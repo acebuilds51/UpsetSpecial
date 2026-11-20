@@ -13,6 +13,9 @@
 //               ?postfail=1 (chat sends fail)
 //               ?trophyfail=1 (getTrophyRoom gets Google's error page; every other call works)
 //               ?claims=1 (name claims: two players claiming one name + a claim for a name already taken)
+//               ?upsetstarted=1 (your saved Upset Special is a searched game that already kicked off;
+//                                the board is still open). searchSnapshotGames answers from a fake
+//                                14-game snapshot (window.__apiCalls shows how often it is asked).
 // Admin writes that matter for the Pot tab (adminTogglePaid, adminLedgerEntry, adminLedgerBatch)
 // update the fake state, so the next getState shows them.
 const fs = require('fs');
@@ -44,6 +47,18 @@ const mock = `<script>
     games.slice(0, 6).forEach(function(g) { picks.push({ week: 1, playerId: 'p3', gameId: g.gameId, pickedTeam: g.homeTeam, isUpset: false }); });
   }
   if (qs.get('unposted') === '1') { games.forEach(function(g) { g.locked = false; }); games[2].kickoff = ''; games[6].spread = ''; }
+  // ?upsetstarted=1: your saved Upset Special is a searched Friday game that kicked off an hour
+  // ago, while the board's games are still open (S-053: the Upset Special box shows it locked)
+  if (qs.get('upsetstarted') === '1') {
+    games.push({ week: 1, gameId: 'gx', espnEventId: 'EX', awayTeam: 'Early Dog', homeTeam: 'Early Fav', favorite: 'Early Fav', spread: 7, source: 'external', kickoff: new Date(Date.now() - 3600000).toISOString(), locked: true, isFinal: false, finalAwayScore: '', finalHomeScore: '' });
+    picks.push({ week: 1, playerId: 'p1', gameId: 'gx', pickedTeam: 'Early Dog', isUpset: true, submittedAt: new Date(Date.now() - 86400000).toISOString() });
+    picks.push({ week: 1, playerId: 'p1', gameId: 'g1', pickedTeam: 'Home 1', isUpset: false, submittedAt: new Date(Date.now() - 86400000).toISOString() });
+  }
+  // The week's frozen-line snapshot for the Upset Special search (searchSnapshotGames): 14
+  // future games + one that already kicked off (left out, as the server does)
+  var snapshot = [];
+  for (var sn = 1; sn <= 14; sn++) snapshot.push({ espnEventId: 'N' + sn, awayTeam: (sn % 2 ? 'Road Dog ' : 'Visitor ') + sn, homeTeam: 'Big Fav ' + sn, favorite: 'Big Fav ' + sn, spread: 3 + sn, kickoff: new Date(Date.now() + (30 + sn) * 3600000).toISOString(), homeLogo: '', awayLogo: '', isSnapshotLine: true, currentFavorite: 'Big Fav ' + sn, currentSpread: sn === 3 ? 9.5 : 3 + sn });
+  snapshot.push({ espnEventId: 'N0', awayTeam: 'Road Dog Started', homeTeam: 'Big Fav 0', favorite: 'Big Fav 0', spread: 4, kickoff: new Date(Date.now() - 3600000).toISOString(), homeLogo: '', awayLogo: '', isSnapshotLine: true });
   var state = { ok: true, players: [{ id: 'p1', name: 'Test Admin', teamName: 'TESTERS', isAdmin: true, active: true }, { id: 'p2', name: 'Pat', teamName: 'PATS', isAdmin: false, active: true }, { id: 'p3', name: 'Sam', teamName: 'SAMS', isAdmin: false, active: true }],
     season: [{ key: 'year', value: 2026 }, { key: 'currentWeek', value: 1 }, { key: 'leagueName', value: 'Upset Special League' }, { key: 'entryFee', value: 100 }, { key: 'weeklyPrize', value: 100 }],
     rotation: [{ week: 1, playerId: 'p2', status: qs.get('unposted') === '1' ? 'submitted' : 'posted', assignedAt: '' }], games: games, picks: picks, ledger: [], bowlGames: [], bowlPicks: [], bowlChampion: [], bowlLedger: [], snapshotCount: 0 };
@@ -116,6 +131,12 @@ const mock = `<script>
         }
         else if (body.action === 'getAllTimeLeaderboard') data = { ok: true, leaderboard: [], upsetHall: hall };
         else if (body.action === 'getAllEspnScores') data = { ok: true, games: [] };
+        else if (body.action === 'searchSnapshotGames') {
+          var qy = String(body.query || '').toLowerCase().trim();
+          data = { ok: true, results: snapshot.filter(function(r) {
+            return new Date(r.kickoff).getTime() - 300000 > Date.now() && (body.listAll || r.awayTeam.toLowerCase().indexOf(qy) >= 0 || r.homeTeam.toLowerCase().indexOf(qy) >= 0);
+          }) };
+        }
         else if (body.action === 'getTrophyRoom') {
           // ?trophyfail=1: Google's error page for the Trophy Room only (the app shows a saved copy or "Try again")
           if (qs.get('trophyfail') === '1') return resolve(new Response('<html>Service unavailable</html>', { status: 503 }));

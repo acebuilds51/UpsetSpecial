@@ -28,7 +28,7 @@
 // Room copies; a chat post bumps only 'cgen', so it no longer drops everyone's getState copy.
 // Apps Script v26+ says which parts changed (`parts`); an older signal drops all but history.
 
-export const VERSION = 'us7';
+export const VERSION = 'us8';
 
 // Actions whose answer never changes anything, so sending one twice is harmless. This is
 // NOT Code.gs's READ_ONLY_ACTIONS (that list means "doesn't bust the state cache" and
@@ -112,7 +112,12 @@ export const COPY_RULES = {
   // us6: own generation (bios, trophies, claims, a game going final, name/photo changes) + 2 h;
   // was 5 min and dropped with every pick save (10/11: 8 visits, 0 from a copy)
   getTrophyRoom:         { key: p => (p.playerId ? 'getTrophyRoom|' + p.playerId : null), maxAge: 120 * MIN, genKey: 'tgen' },
-  getAllEspnScores:      { key: () => 'getAllEspnScores', maxAge: 45 * 1000, ignoreGen: true }       // ESPN, not the Sheet
+  getAllEspnScores:      { key: () => 'getAllEspnScores', maxAge: 45 * 1000, ignoreGen: true },      // ESPN, not the Sheet
+  // us8 (S-054): the week's whole frozen-line list for the Upset Special search (the app now
+  // loads it once and filters on the phone). Every snapshot write calls invalidateStateCache
+  // (snapshotCount is in the state), so 'gen' drops it; 10 min = the ESPN "LIVE" line's own
+  // copy age in Apps Script. Typed searches (no listAll) are not copied.
+  searchSnapshotGames:   { key: p => (p.listAll && p.week !== undefined && p.week !== '' && Number(p.week) >= 0 ? 'searchSnapshotGames|w' + Number(p.week) : null), maxAge: 10 * MIN }
 };
 const MAX_COPY_CHARS = 1500 * 1000; // D1 rows hold 2 MB; anything bigger just isn't copied
 // When Google fails a copied read, a copy up to this old (or the read's max age, if longer)

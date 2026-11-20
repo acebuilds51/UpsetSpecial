@@ -486,6 +486,26 @@ test('us4: every NO_BUMP write is in Code.gs READ_ONLY_ACTIONS and is not a pure
   }
 });
 
+test('us8: the Upset Special search list (listAll) is copied per week, max 10 min; typed searches never are', async () => {
+  const w = setup2({ answers: { searchSnapshotGames: b => ({ ok: true, results: [{ week: b.week, q: b.query || '' }] }) } });
+  await w.stale();
+  await w.post({ action: 'searchSnapshotGames', week: 12, listAll: true });
+  const b = await w.post({ action: 'searchSnapshotGames', week: 12, listAll: true });
+  assert.equal(b.headers.get('x-front-door'), 'copy');
+  assert.equal(w.hits.searchSnapshotGames, 1);
+  await w.post({ action: 'searchSnapshotGames', week: 13, listAll: true });
+  assert.equal(w.hits.searchSnapshotGames, 2, 'each week has its own copy');
+  await w.post({ action: 'searchSnapshotGames', week: 12, query: 'ala' });
+  await w.post({ action: 'searchSnapshotGames', week: 12, query: 'ala' });
+  assert.equal(w.hits.searchSnapshotGames, 4, 'typed searches always go to Apps Script');
+  w.env.DB.raw.prepare("UPDATE copies SET stored_at = stored_at - 10 * 60000 - 1000 WHERE key = 'searchSnapshotGames|w12'").run();
+  await w.post({ action: 'searchSnapshotGames', week: 12, listAll: true });
+  assert.equal(w.hits.searchSnapshotGames, 5, 'max age 10 min');
+  await w.stale();                                   // a snapshot job (invalidateStateCache) signals 'state'
+  await w.post({ action: 'searchSnapshotGames', week: 12, listAll: true });
+  assert.equal(w.hits.searchSnapshotGames, 6, 'a snapshot change drops it');
+});
+
 test('every copied read is a pure read', () => {
   for (const a of Object.keys(COPY_RULES)) assert.ok(PURE_READS.has(a), a);
 });

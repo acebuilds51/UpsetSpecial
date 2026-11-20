@@ -499,7 +499,7 @@ table.simple td{ padding:10px 6px; border-bottom:1px solid var(--hairline-soft);
 // owner can see at a glance whether a phone is running the latest version.
 // v14.0 (2026-09-29): Cloudflare front door, safe pick-save retries, picker screen keeps
 // selections, update banner on resume, This Week fits on phones.
-const VERSION = 'v15.4';
+const VERSION = 'v15.5';
 
 const CONFIG = {
   // Cloudflare front door (worker/, docs/cloudflare-front-door-plan.md): passes every request to
@@ -2564,6 +2564,20 @@ function isUpsetSpecialLocked(games) {
   return Date.now() >= earliest - 5 * 60 * 1000;
 }
 
+// S-053: the player's SAVED Upset Special game, when it has already locked (e.g. a searched
+// Friday game) while the board's Upset Special window is still open. The server refuses to
+// move an Upset Special off a game that has started (and then saves nothing at all), so the
+// app treats the Upset Special as closed for this player and re-sends the saved one.
+function myLockedUpsetGame_(week) {
+  const s = getMyPicksForWeek(week).find(p => p.isUpset === true || p.isUpset === 'TRUE');
+  if (!s) return null;
+  const g = (State.games || []).find(x => x.gameId === s.gameId);
+  return g && isGamePickLocked(g) ? g : null;
+}
+function isUpsetClosedFor_(week, games) {
+  return isUpsetSpecialLocked(games) || !!myLockedUpsetGame_(week);
+}
+
 // Returns true if the earliest game of the week has kicked off (picks visible for upset)
 function isUpsetPicksRevealed(games) {
   if (!games || games.length === 0) return false;
@@ -2907,10 +2921,12 @@ function renderPicksBoard(content, week, games, earlyWarning) {
     </div>
     <div id="games-board"></div>
     <div class="section-label">Upset Special</div>
-    ${isUpsetSpecialLocked(games) ? `
+    ${isUpsetClosedFor_(week, games) ? `
       <div class="card">
         <div style="font-size:13px; font-weight:700; color:var(--gold); margin-bottom:4px;">🔒 Upset Special Locked</div>
-        <p class="helptext" style="line-height:1.6;">The Upset Special locks 5 minutes before the first game of the week. ${hasUpset ? `Your pick: <strong style="color:var(--gold);">${Object.keys(_draftPicks).find(gid => _draftPicks[gid].isUpset) ? _draftPicks[Object.keys(_draftPicks).find(gid => _draftPicks[gid].isUpset)].pickedTeam : (_upsetSelection ? _upsetSelection.pickedTeam : '—')}</strong>` : '<span style="color:var(--loss);">No Upset Special submitted — you will receive 0 upset points this week.</span>'}</p>
+        <p class="helptext" style="line-height:1.6;">${!isUpsetSpecialLocked(games) && myLockedUpsetGame_(week)
+          ? `Your Upset Special game (${escapeHtml(myLockedUpsetGame_(week).awayTeam)} @ ${escapeHtml(myLockedUpsetGame_(week).homeTeam)}) has kicked off, so it's locked in. Your straight picks can still be changed until each game locks.`
+          : 'The Upset Special locks 5 minutes before the first game of the week.'} ${hasUpset ? `Your pick: <strong style="color:var(--gold);">${Object.keys(_draftPicks).find(gid => _draftPicks[gid].isUpset) ? _draftPicks[Object.keys(_draftPicks).find(gid => _draftPicks[gid].isUpset)].pickedTeam : (_upsetSelection ? _upsetSelection.pickedTeam : '—')}</strong>` : '<span style="color:var(--loss);">No Upset Special submitted — you will receive 0 upset points this week.</span>'}</p>
         ${isUpsetPicksRevealed(games) ? `
           <div style="margin-top:10px; padding-top:10px; border-top:1px solid var(--hairline);">
             <div class="helptext" style="font-weight:700; margin-bottom:6px;">All Upset Picks Revealed: <span class="cbs-tag">tap one to watch on CBS</span></div>
@@ -2972,8 +2988,9 @@ function restoreStoredDraft_(week, games, syncFingerprint) {
   });
   let upsetSelection = stored.upsetSelection || null;
   let upsetMode = stored.upsetMode || 'board';
-  // Once the Upset Special has locked, the saved one stands.
-  if (isUpsetSpecialLocked(games)) {
+  // Once the Upset Special has locked (for everyone, or because this player's own Upset
+  // Special game has started), the saved one stands.
+  if (isUpsetClosedFor_(week, games)) {
     // (on the board, the Upset Special game's straight pick is the same underdog, so keep that game whole)
     Object.keys(restored).forEach(gid => { if (restored[gid]) restored[gid] = Object.assign({}, restored[gid], { isUpset: false }); });
     Object.keys(fromServer).forEach(gid => { if (fromServer[gid] && fromServer[gid].isUpset) restored[gid] = fromServer[gid]; });
@@ -3155,8 +3172,12 @@ function renderUpsetSearchArea(week, games) {
     input.oninput = () => {
       window._lastUpsetSearchActivity = Date.now();
       clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => runUpsetSearch(input.value, week, games), 700);
+      // list already on the phone: filter almost at once; otherwise wait for a pause as before
+      debounceTimer = setTimeout(() => runUpsetSearch(input.value, week, games), upsetListFresh_(week) ? 120 : 700);
     };
+    // fetch the week's list while they start typing (S-054); a failure here is retried by the search itself
+    // (not again within a minute of a failed load: this area re-renders on every pick tap)
+    if (!(window._upsetListFailedAt > Date.now() - 60000)) loadUpsetList_(week).catch(() => { window._upsetListFailedAt = Date.now(); });
     document.getElementById('upset-browse-all-btn').onclick = () => {
       input.value = '';
       runUpsetBrowseAll(week, games);
@@ -3233,6 +3254,45 @@ function renderUpsetResultRows(resultsEl, results, week, games) {
 }
 
 let _upsetSearchSeq = 0;
+
+// S-054: the week's whole frozen-line list, loaded once per visit (the Worker keeps a copy
+// for everyone, up to 10 min) and searched on the phone -- typing used to send a Google
+// request per pause (16 of 16 went to Google on 11/19; one took 126 s). Kept 10 min.
+const UPSET_LIST_MAX_AGE_MS = 10 * 60 * 1000;
+let _upsetList = null;          // { week, at, results }
+let _upsetListLoading = null;   // { week, promise }
+function upsetListFresh_(week) {
+  return _upsetList && _upsetList.week === week && Date.now() - _upsetList.at < UPSET_LIST_MAX_AGE_MS ? _upsetList : null;
+}
+// Resolves to the list, or throws (.snapshotMissing = the server answered with a reason, e.g. no snapshot yet).
+function loadUpsetList_(week) {
+  const fresh = upsetListFresh_(week);
+  if (fresh) return Promise.resolve(fresh.results);
+  if (_upsetListLoading && _upsetListLoading.week === week) return _upsetListLoading.promise;
+  // silent: the search box shows what went wrong in place (no toast for a background load)
+  const promise = api('searchSnapshotGames', { week, listAll: true }, true).then(data => {
+    _upsetList = { week, at: Date.now(), results: data.results || [] };
+    return _upsetList.results;
+  }, e => {
+    // a real answer from the server (e.g. "No line snapshot found for this week") is shown as is
+    if (!(e.transient || e.name === 'AbortError' || e.name === 'TypeError')) e.snapshotMissing = true;
+    throw e;
+  }).finally(() => { if (_upsetListLoading && _upsetListLoading.promise === promise) _upsetListLoading = null; });
+  _upsetListLoading = { week, promise };
+  return promise;
+}
+// Same rules as apiSearchSnapshotGames: team name contains the text, not yet locked
+// (a copy can be up to 10 min old, so games that locked since are dropped here), by kickoff.
+function filterUpsetList_(list, query, listAll) {
+  const q = String(query || '').toLowerCase().trim();
+  const now = Date.now();
+  const open = r => !r.kickoff || now < new Date(r.kickoff).getTime() - 5 * 60 * 1000;
+  return list
+    .filter(r => open(r) && (listAll || String(r.awayTeam || '').toLowerCase().includes(q) || String(r.homeTeam || '').toLowerCase().includes(q)))
+    .sort((a, b) => new Date(a.kickoff || 0) - new Date(b.kickoff || 0))
+    .slice(0, listAll ? 200 : 20);
+}
+
 async function runUpsetSearch(query, week, games) {
   window._lastUpsetSearchActivity = Date.now();
   const mySeq = ++_upsetSearchSeq; // this request's sequence number, captured before any await
@@ -3241,7 +3301,19 @@ async function runUpsetSearch(query, week, games) {
     return;
   }
   const resultsEl = document.getElementById('upset-search-results');
+  const have = upsetListFresh_(week);
+  if (have) { renderUpsetResultRows(resultsEl, filterUpsetList_(have.results, query, false), week, games); return; }
   resultsEl.innerHTML = '<div class="helptext">Searching...</div>';
+  try {
+    const list = await loadUpsetList_(week);
+    if (mySeq !== _upsetSearchSeq) return;
+    renderUpsetResultRows(resultsEl, filterUpsetList_(list, query, false), week, games);
+    return;
+  } catch (e) {
+    if (mySeq !== _upsetSearchSeq) return;
+    if (e.snapshotMissing) { resultsEl.innerHTML = `<div class="helptext" style="color:var(--loss);">${escapeHtml(e.message)}</div>`; return; }
+    // the list didn't load: fall back to the old one-search-at-a-time request below
+  }
   try {
     // always search the Monday snapshot -- never live ESPN -- so lines are always the opening line
     const data = await api('searchSnapshotGames', { query, week });
@@ -3268,18 +3340,16 @@ async function runUpsetBrowseAll(week, games) {
   window._lastUpsetSearchActivity = Date.now();
   const mySeq = ++_upsetSearchSeq;
   const resultsEl = document.getElementById('upset-search-results');
-  resultsEl.innerHTML = '<div class="helptext">Loading this week\'s full slate...</div>';
+  if (!upsetListFresh_(week)) resultsEl.innerHTML = '<div class="helptext">Loading this week\'s full slate...</div>';
   try {
-    const data = await api('searchSnapshotGames', { week, listAll: true });
+    const list = await loadUpsetList_(week);
     if (mySeq !== _upsetSearchSeq) return; // a newer search/browse started while this was in flight
-    if (!data.ok && data.error) {
-      resultsEl.innerHTML = `<div class="helptext" style="color:var(--loss);">${escapeHtml(data.error)}</div>`;
-      return;
-    }
-    renderUpsetResultRows(resultsEl, data.results || [], week, games);
+    renderUpsetResultRows(resultsEl, filterUpsetList_(list, '', true), week, games);
   } catch (e) {
     if (mySeq !== _upsetSearchSeq) return;
-    resultsEl.innerHTML = '<div class="helptext">Couldn\'t load the full slate. Try again.</div>';
+    resultsEl.innerHTML = e.snapshotMissing
+      ? `<div class="helptext" style="color:var(--loss);">${escapeHtml(e.message)}</div>`
+      : '<div class="helptext">Couldn\'t load the full slate. Try again.</div>';
   }
 }
 
@@ -3316,7 +3386,11 @@ function updateBoardHeader() {
   // Unsaved changes: say so, float the save button above the nav, keep a copy on the phone
   const unsaved = draftDiffersFromSaved_(week, games, _draftPicks, _upsetSelection);
   const noteEl = document.getElementById('draft-unsaved-note');
-  if (noteEl) noteEl.style.display = unsaved ? 'block' : 'none';
+  if (noteEl) {
+    noteEl.style.display = unsaved ? 'block' : 'none';
+    noteEl.textContent = _savingPicks ? '⏳ Saving…' : '● Not saved yet';
+    noteEl.style.color = _savingPicks ? 'var(--gold)' : 'var(--loss)';
+  }
   // Partial saves are allowed, so keep telling them what's still to pick
   const left = describePicksLeft_(picksLeftToMake_(games, _draftPicks, _upsetSelection));
   const todoEl = document.getElementById('draft-todo-note');
@@ -3357,16 +3431,25 @@ function renderPicksDueBanner() {
         const next = locks.length ? Math.min(...locks) : null;
         const ms = next ? next - Date.now() : null;
         const inText = ms == null ? '' : ms < 3600000 ? Math.max(1, Math.floor(ms / 60000)) + ' min' : Math.floor(ms / 3600000) + 'h ' + Math.floor((ms % 3600000) / 60000) + 'm';
+        const saveLabel = saved.length > 0 ? 'Update My Picks' : 'Submit My Picks';
+        if (_savingPicks) {
+          // A save is on its way (5-11s live): don't tell them the opposite while it runs.
+          const slow = Date.now() - _savingSince > 12000;
+          html = `<div class="pd-icon">⏳</div>
+            <div class="pd-text"><div class="pd-title">${slow ? 'Still saving your picks…' : 'Saving your picks…'}</div>
+            <div class="pd-sub">${slow ? 'Google is slow right now. Keep the app open.' : 'This can take up to 10 seconds. Keep the app open.'}</div></div>`;
+        } else {
         const title = unsaved ? 'Your picks aren\'t saved!'
           : saved.length === 0 ? `You haven't made your Week ${week} picks`
           : `Still to pick: ${what}`;
-        const sub = unsaved ? 'Tap Save My Picks or you\'ll lose them'
+        const sub = unsaved ? `Tap ${saveLabel} or you'll lose them`
           : ms != null ? `${ms < 3600000 ? '⏰ ' : ''}Next pick locks in ${inText}` + (left.games && !left.upset ? ' — unpicked games get the favorite' : '')
           : 'Tap to finish';
         cls = unsaved || (ms != null && ms < 30 * 60000) ? 'critical' : (ms != null && ms < 3 * 3600000) ? 'urgent' : '';
         html = `<div class="pd-icon">${unsaved ? '💾' : '<div class="pd-siren"><span>🚨</span></div>'}</div>
           <div class="pd-text"><div class="pd-title">${escapeHtml(title)}</div><div class="pd-sub">${escapeHtml(sub)}</div></div>
           <div class="pd-go">${unsaved ? 'Save' : 'Finish'} →</div>`;
+        }
       }
     }
   } catch (e) { html = ''; }
@@ -3400,6 +3483,7 @@ function slateNavBadge_() {
   return '';
 }
 
+var _savingPicks = false, _savingSince = 0; // var: the banner (defined above) can render before this line runs
 async function submitMyPicks(week, games) {
   // Partial saves are fine: players can save some games now and finish later (the app
   // keeps nudging them about what's left). Locked games send what's already saved --
@@ -3416,7 +3500,7 @@ async function submitMyPicks(week, games) {
   }).filter(Boolean);
 
   let upsetPick = null;
-  if (isUpsetSpecialLocked(games)) {
+  if (isUpsetClosedFor_(week, games)) {
     const s = saved.find(isUp);
     if (s) upsetPick = { gameId: s.gameId, pickedTeam: s.pickedTeam, isUpset: true };
   } else if (_upsetMode === 'board') {
@@ -3437,8 +3521,19 @@ async function submitMyPicks(week, games) {
   const btn = document.getElementById('submit-picks-btn');
   if (btn.disabled) return; // already submitting -- ignore a rapid second tap
   btn.disabled = true;
-  btn.innerHTML = '<span class="spinner" style="border-top-color:#1A1206;"></span>';
+  btn.innerHTML = '<span class="spinner" style="border-top-color:#1A1206;"></span> Saving…';
+  // S-052: while the save runs (5-11s live) the banner and header say "Saving…", not "aren't saved".
+  _savingPicks = true;
+  _savingSince = Date.now();
+  updateBoardHeader();
+  const slowTimer = setTimeout(() => {
+    if (!_savingPicks) return;
+    const b = document.getElementById('submit-picks-btn');
+    if (b && b.disabled) b.innerHTML = '<span class="spinner" style="border-top-color:#1A1206;"></span> Still saving…';
+    renderPicksDueBanner();
+  }, 12500);
   let confirmedLate = false;
+  try {
   try {
     // One requestId per tap: if Google loses the answer, the resend can't save twice.
     const req = { week, playerId: State.player.id, picks, requestId: newRequestId() };
@@ -3465,6 +3560,11 @@ async function submitMyPicks(week, games) {
         : (e.message || 'Something went wrong — try again.'), 'error');
       return;
     }
+  }
+  } finally {
+    _savingPicks = false;
+    clearTimeout(slowTimer);
+    updateBoardHeader();
   }
   // Saved. Show it straight away from what was just sent, and refresh in the background.
   // The refresh used to be awaited inside the try above, so when getState failed after a
