@@ -499,7 +499,7 @@ table.simple td{ padding:10px 6px; border-bottom:1px solid var(--hairline-soft);
 // owner can see at a glance whether a phone is running the latest version.
 // v14.0 (2026-09-29): Cloudflare front door, safe pick-save retries, picker screen keeps
 // selections, update banner on resume, This Week fits on phones.
-const VERSION = 'v15.5';
+const VERSION = 'v15.6';
 
 const CONFIG = {
   // Cloudflare front door (worker/, docs/cloudflare-front-door-plan.md): passes every request to
@@ -2680,7 +2680,7 @@ function renderPickerSubmissionForm(content, week) {
           <button class="btn btn-ghost btn-sm" id="picker-load-btn">Load</button>
         </div>
       </div>
-      <p class="helptext">Board games are weekend-only (Sat/Sun), per league rule. Defaults to this Saturday and Sunday.</p>
+      <p class="helptext">Board games are weekend-only (Sat/Sun), per league rule — except in a short week (fewer than 10 weekend games, like championship week), when Friday games are added. Defaults to this Saturday and Sunday.</p>
     </div>
     <div id="picker-games-list" data-week="${week}"><div class="empty-state"><p>Loading this weekend's games from ESPN...</p></div></div>
     <button class="btn btn-gold btn-block" id="submit-slate-btn" style="margin-top:6px;" disabled>Select 10 Games to Submit</button>
@@ -2737,8 +2737,16 @@ async function loadPickerSlate(content, week) {
 // The snapshot source in particular ignores the date-range inputs entirely (it
 // returns whatever was captured for the week), so this filter is what actually
 // enforces the rule regardless of which source the games came from.
+// Exception: a short week (conference championships -- e.g. 5 Friday + 5 Saturday
+// games) has fewer than 10 weekend games, so a board couldn't be built at all. Then
+// Friday games that haven't kicked off are added too.
 function filterToWeekend(games) {
-  return (games || []).filter(g => g.kickoff && [0, 6].includes(new Date(g.kickoff).getDay()));
+  const all = (games || []).filter(g => g.kickoff);
+  const weekend = all.filter(g => [0, 6].includes(new Date(g.kickoff).getDay()));
+  if (weekend.length >= 10) return weekend;
+  const now = Date.now();
+  const friday = all.filter(g => new Date(g.kickoff).getDay() === 5 && new Date(g.kickoff).getTime() > now);
+  return friday.concat(weekend).sort((a, b) => new Date(a.kickoff) - new Date(b.kickoff));
 }
 
 function renderPickerGamesList(week) {
