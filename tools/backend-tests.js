@@ -720,6 +720,16 @@ test('Bowl Bonanza end to end: every round against the line, variable size, reve
   ok(rec.ok); eq(rec.winners[0].teamName, 'TEAM2'); eq(rec.winners[0].points, 13.5); eq(rec.winners.length, 2, 'players with no points are not winners');
 });
 
+test('season finale recap: a "Looking Ahead" section from the AI is removed, the rest is kept', () => {
+  const env = loadBackend();
+  const L = t => '<div style="font-size:11px;font-weight:800;">' + t + '</div>';
+  const html = L('Week 14 Recap') + '<p>CADE won.</p><hr style="border:none;">' + L('Looking Ahead') + '<p>Next week somebody earns it.</p>' + L('Shout-outs') + '<p>kept</p>';
+  const out = env.ctx.stripLookingAhead_(html);
+  ok(out.indexOf('Looking Ahead') < 0 && out.indexOf('Next week') < 0, out);
+  ok(out.indexOf('CADE won.') >= 0 && out.indexOf('kept') >= 0 && out.indexOf('Week 14 Recap') >= 0);
+  eq(env.ctx.stripLookingAhead_(L('Winners') + '<p>a</p>' + L('Looking ahead') + '<p>b</p>'), L('Winners') + '<p>a</p>', 'at the end too');
+});
+
 test('season finale: champions + payouts from the full pot, ties pool and split their places, Bowl Bonanza teaser', () => {
   const env = loadBackend(); const { kickoff } = seedLeague(env);
   env.call('submitPicks', picksPayload('p2', { espnEventId: 'E100', awayTeam: 'Dog U', homeTeam: 'Fav U', pickedTeam: 'Dog U' })); // +14

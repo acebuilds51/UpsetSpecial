@@ -1,4 +1,4 @@
-// v34-bowl-ats-all-dec06  (Code.gs -- must equal CODE_VERSION below; a test checks it)
+// v35-finale-recap-dec06  (Code.gs -- must equal CODE_VERSION below; a test checks it)
 /**
  * UPSET SPECIAL LEAGUE — Backend v2 (Google Apps Script)
  * --------------------------------------------------------
@@ -90,7 +90,7 @@ const POINT_VALUES = { round1: 1, quarter: 3, semi: 4, champion: 5 };
 // verify from a live response (added tonight to debug a deployment propagation
 // issue). Every API response includes this as `_version` -- if it's ever
 // missing or stale on a live response, the deployment isn't running current code.
-var CODE_VERSION = 'v34-bowl-ats-all-dec06';
+var CODE_VERSION = 'v35-finale-recap-dec06';
 
 // Actions that never change anything in the cached state (players, season, rotation,
 // games, bowl games/champion/ledger). Every OTHER action busts the state cache on
@@ -7837,7 +7837,7 @@ function apiAdminGenerateResultsEmail(payload) {
       ? recap.perfectWeeks.map(function(p) { return p.team; }).join(', ')
       : 'none') + '\n' +
     (seasonFinale ? '\nSEASON STATUS: Week ' + recap.week + ' was the FINAL week of the ' + recap.year + ' regular season. ' +
-      'The official final standings, season prize winners and season awards are printed below the recap from the data. ' +
+      'The official final standings, season prize winners and season awards are printed above the recap from the data. ' +
       'Bowl Bonanza (the bowl-season pick\'em) opens as soon as the bowl matchups are set.\n' : '');
 
   var system =
@@ -7874,14 +7874,20 @@ function apiAdminGenerateResultsEmail(payload) {
     '<div style="border-left:4px solid #F2B632;background:#fffbf2;border-radius:0 8px 8px 0;padding:14px 16px;margin:18px 0;"><p style="margin:0;font-size:14px;color:#3a2a00;line-height:1.6;">callout text</p></div>\n' +
     '<ul style="list-style:none;margin:14px 0;padding:0;"><li style="padding:5px 0 5px 20px;position:relative;font-size:14px;">&rarr; item</li></ul>\n' +
     '<hr style="border:none;border-top:1px solid #ebe5d8;margin:22px 0;">\n\n' +
-    'STRUCTURE: open with the headline story of the week, then a Winners section, then an Upset Special ' +
-    'section, then a Notable Performances or Bad Beats section, then a short forward-looking close. ' +
-    '350-500 words. Bold team names with <strong>.' +
-    (seasonFinale ? '\n\nSEASON FINALE: this was the last week of the regular season. Make the close a send-off for the season: ' +
-      'say the season is over, point readers to the Final Standings and season champions listed below the recap, and announce ' +
-      'that Bowl Bonanza is coming as soon as the bowl matchups are set. Do NOT name the season champions, season places, ' +
-      'season point totals or prize money anywhere in your text -- you do not have that data, and the official block below has it. ' +
-      'Every point total you write must still be a WEEK total from PLAYER PERFORMANCE.' : '');
+    (seasonFinale
+      // The finale email leads with the season champions / payouts block (from the data);
+      // the week's write-up is a short lead-in to it, not the main event.
+      ? 'STRUCTURE: this is the LAST week of the regular season, and the email is mainly the season results, which are ' +
+        'printed ABOVE your text from the data. Write a SHORT week recap: 120-200 words, no more than 3 short paragraphs ' +
+        'and at most one section label ("Week ' + recap.week + ' Recap"). Cover only the week winner, the biggest Upset ' +
+        'Special story, and one quick line of color. End with one sentence: thanks for a great season, and Bowl Bonanza ' +
+        'is coming as soon as the bowl matchups are set. NO "Looking Ahead" section and nothing about next week -- the ' +
+        'regular season is over. Do NOT name the season champions, season places, season point totals or prize money -- ' +
+        'you do not have that data. Every point total you write must be a WEEK total from PLAYER PERFORMANCE. ' +
+        'Bold team names with <strong>.'
+      : 'STRUCTURE: open with the headline story of the week, then a Winners section, then an Upset Special ' +
+        'section, then a Notable Performances or Bad Beats section, then a short forward-looking close. ' +
+        '350-500 words. Bold team names with <strong>.');
 
   var bodyHtml = '', lastErrors = [], verified = false;
   var maxAttempts = 3, attemptIssues = [];
@@ -7929,6 +7935,8 @@ function apiAdminGenerateResultsEmail(payload) {
 
   // Never let a cut-off tag swallow the box score appended below it
   bodyHtml = bodyHtml.replace(/<[^>]*$/, '');
+  // The season is over: never send a "Looking Ahead" / "next week" section, even if the AI writes one
+  if (seasonFinale) bodyHtml = stripLookingAhead_(bodyHtml);
 
   var headline = seasonFinale ? 'Week ' + recap.week + ' Results & ' + recap.year + ' Season Champions' : 'Week ' + recap.week + ' Results';
   var sub = recap.upsetHitters.length
@@ -7940,7 +7948,9 @@ function apiAdminGenerateResultsEmail(payload) {
   // reference appended below the narrative, since the AI's prose is never the
   // source of truth for a real-money league, however well the automated check
   // above performs.
-  var boxScoreHtml = (seasonFinale ? buildSeasonFinaleHtml_(finale) : '') + buildShoutoutsHtml_(week) + buildOfficialBoxScoreHtml_(recap);
+  // Finale: the season champions / payouts lead the email, the short week recap follows.
+  if (seasonFinale) bodyHtml = buildSeasonFinaleHtml_(finale) + bodyHtml;
+  var boxScoreHtml = buildShoutoutsHtml_(week) + buildOfficialBoxScoreHtml_(recap);
 
   var draft = {
     ok: true,
@@ -7965,6 +7975,12 @@ function apiAdminGenerateResultsEmail(payload) {
   saveResultsDraft_(draft);
   draft.html = buildEmailHtml(headline, sub, bodyHtml + boxScoreHtml);
   return draft;
+}
+
+// Drops a "Looking Ahead" / "Next Week" section (its label and everything up to the next
+// section label, or the end) from the AI's recap.
+function stripLookingAhead_(html) {
+  return String(html).replace(/(<hr[^>]*>\s*)?<div[^>]*>\s*(looking ahead|next week|what'?s next|up next)\s*<\/div>[\s\S]*?(?=<div style="font-size:11px|$)/gi, '');
 }
 
 var RESULTS_DRAFT_TTL = 21600; // 6h, CacheService's maximum
