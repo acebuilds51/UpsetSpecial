@@ -499,7 +499,7 @@ table.simple td{ padding:10px 6px; border-bottom:1px solid var(--hairline-soft);
 // owner can see at a glance whether a phone is running the latest version.
 // v14.0 (2026-09-29): Cloudflare front door, safe pick-save retries, picker screen keeps
 // selections, update banner on resume, This Week fits on phones.
-const VERSION = 'v15.6';
+const VERSION = 'v15.7';
 
 const CONFIG = {
   // Cloudflare front door (worker/, docs/cloudflare-front-door-plan.md): passes every request to
@@ -2270,6 +2270,14 @@ function isGameStarted(game) {
 /* ---- Live "how am I doing" helpers (display only -- official scoring stays on final scores) ---- */
 // Latest known score. While a game is in progress, prefer the Scores tab's ESPN feed
 // (under a minute old, has the clock) over the score the backend writes every ~5 min.
+// ESPN's home/away can be the reverse of the board row (neutral sites, e.g. conference
+// championships), so the feed's scores are matched to the row's teams by name (same rule as
+// alignEspnScores_ in Code.gs).
+function espnScoresFor_(g, e) {
+  const n = s => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const swapped = !!n(e.homeTeam) && n(e.homeTeam) === n(g.awayTeam) && n(e.awayTeam) === n(g.homeTeam);
+  return swapped ? { away: e.homeScore, home: e.awayScore } : { away: e.awayScore, home: e.homeScore };
+}
 function liveScoreFor(g) {
   let espn = null;
   try {
@@ -2277,8 +2285,9 @@ function liveScoreFor(g) {
       espn = (_liveScoresCache.games || []).find(e => String(e.espnEventId) === String(g.espnEventId) && (e.status === 'live' || e.status === 'final'));
     }
   } catch (e) {}
-  const away = espn && espn.awayScore !== '' ? espn.awayScore : g.finalAwayScore;
-  const home = espn && espn.homeScore !== '' ? espn.homeScore : g.finalHomeScore;
+  const es = espn ? espnScoresFor_(g, espn) : null;
+  const away = es && es.away !== '' ? es.away : g.finalAwayScore;
+  const home = es && es.home !== '' ? es.home : g.finalHomeScore;
   const hasScore = (isGameStarted(g) || isGameFinal(g)) && away !== '' && away != null && home !== '' && home != null;
   let clock = '';
   if (espn && espn.status === 'live' && espn.period) clock = (Number(espn.period) > 4 ? 'OT' : 'Q' + espn.period) + (espn.clock ? ' ' + espn.clock : '');
@@ -2362,7 +2371,7 @@ function upsetGlowKeys_() {
   currentUpsetGames_().forEach(({ g, team }) => {
     const e = espnLiveEntry_(g);
     if (!e || e.status !== 'live' || Number(e.period) < 4 || isGameFinal(g)) return;
-    const a = Number(e.awayScore), h = Number(e.homeScore);
+    const es = espnScoresFor_(g, e), a = Number(es.away), h = Number(es.home);
     if (team === g.homeTeam ? h > a : team === g.awayTeam ? a > h : false) keys.add(upsetKey_(g, team));
   });
   return keys;

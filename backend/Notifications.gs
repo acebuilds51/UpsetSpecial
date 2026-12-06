@@ -1,4 +1,4 @@
-// v29-upset-alerts-nov07  (Notifications.gs -- the backend version this copy belongs to; must equal CODE_VERSION in Code.gs)
+// v30-score-sides-dec06  (Notifications.gs -- the backend version this copy belongs to; must equal CODE_VERSION in Code.gs)
 // ============================================================
 //  UPSET SPECIAL — Notifications & week/season finalization (v2, Sep 2026)
 //
@@ -134,7 +134,8 @@ function upsetAlertLeads_(games, espnGames, alerted) {
   games.forEach(function(g) {
     var e = byId[String(g.espnEventId)];
     if (!e || e.status !== 'live' || Number(e.period) < 4) return;
-    var a = Number(e.awayScore) || 0, h = Number(e.homeScore) || 0;
+    var sides = alignEspnScores_(g, e.homeTeam, e.awayTeam, e.homeScore, e.awayScore);
+    var a = Number(sides.away) || 0, h = Number(sides.home) || 0;
     if (a === h) return;
     var leader = a > h ? g.awayTeam : g.homeTeam;
     if (!g.favorite || leader === g.favorite) return; // only an underdog in front is an upset

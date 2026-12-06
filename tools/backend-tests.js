@@ -578,6 +578,52 @@ test('Upset Alert: an Upset Special underdog leading in the 4th pushes ONLY the 
     [{ espnEventId: 'X', status: 'live', period: 4, awayScore: '28', homeScore: '28' }], {}).length, 0, 'a tie is not a lead');
 });
 
+test('scores are matched to the board row BY TEAM when ESPN lists home/away the other way (neutral site)', () => {
+  // 2026 Week 14: board Indiana @ UCLA, ESPN UCLA @ Indiana -- UCLA was credited with Indiana's 31
+  const env = loadBackend(); const { kickoff } = seedLeague(env); enablePush(env);
+  env.call('submitPicks', picksPayload('p2', { espnEventId: 'E100', awayTeam: 'Dog U', homeTeam: 'Fav U', pickedTeam: 'Dog U' }));
+  espnEvents = [];
+  for (let i = 1; i <= 10; i++) espnEvents.push(mkEvent('E' + i, 'Away' + i, 'Home' + i, { date: kickoff, final: true, homeScore: 30, awayScore: 20 }));
+  espnEvents[0] = mkEvent('E1', 'Home1', 'Away1', { date: kickoff, final: true, homeScore: 31, awayScore: 21 }); // reversed: Away1 won 31-21
+  espnEvents.push(mkEvent('E100', 'Fav U', 'Dog U', { date: kickoff, final: true, homeScore: 10, awayScore: 31 })); // reversed: Fav U won
+  ok(env.call('adminFetchResults', { adminId: 'p1', week: 1 }).ok);
+  env.ctx._sheetDataCache = {};
+  const g1 = rowsOf(env, 'Games').find(g => g.espnEventId === 'E1');
+  eq([Number(g1.finalAwayScore), Number(g1.finalHomeScore)], [31, 21], 'Away1 keeps its own 31');
+  const g2 = rowsOf(env, 'Games').find(g => g.espnEventId === 'E2');
+  eq([Number(g2.finalAwayScore), Number(g2.finalHomeScore)], [20, 30], 'same orientation is untouched');
+  const dog = rowsOf(env, 'Games').find(g => g.espnEventId === 'E100');
+  eq([Number(dog.finalAwayScore), Number(dog.finalHomeScore)], [10, 31], 'Dog U lost 10-31 -> no Upset Special hit');
+  env.ctx.checkGameFinalNotifications();
+  eq(rowsOf(env, 'UpsetHistory').find(r => r.teamName === 'TEAM2').hit, false);
+
+  // the 5-minute auto score sync takes the same path
+  const env2 = loadBackend(); const k2 = seedLeague(env2, { kickoffOffset: -3 * 3600000 }).kickoff;
+  espnEvents = [mkEvent('E3', 'Home3', 'Away3', { date: k2, final: true, homeScore: 27, awayScore: 24 })];
+  env2.ctx._sheetDataCache = {}; env2.ctx.autoFetchScoresForWeek(1); env2.ctx._sheetDataCache = {};
+  const g3 = rowsOf(env2, 'Games').find(g => g.espnEventId === 'E3');
+  eq([Number(g3.finalAwayScore), Number(g3.finalHomeScore)], [27, 24]);
+
+  // the live Upset Alert feed too: the feed says home 'A' leads, and A is the board's AWAY underdog
+  const leads = env.ctx.upsetAlertLeads_([{ gameId: 'x', espnEventId: 'X', awayTeam: 'A', homeTeam: 'B', favorite: 'B' }],
+    [{ espnEventId: 'X', status: 'live', period: 4, awayTeam: 'B', homeTeam: 'A', awayScore: '10', homeScore: '17' }], {});
+  eq(leads.length, 1); eq(leads[0].team, 'A'); eq([leads[0].awayScore, leads[0].homeScore], [17, 10]);
+});
+
+test('admin result override after the week wrapped up re-writes that week UpsetHistory', () => {
+  const env = loadBackend(); const { kickoff } = seedLeague(env); enablePush(env);
+  env.call('submitPicks', picksPayload('p2', { espnEventId: 'E100', awayTeam: 'Dog U', homeTeam: 'Fav U', pickedTeam: 'Dog U' }));
+  finishWeek(env, kickoff, 2); // Dog U wins 24-10
+  env.ctx._sheetDataCache = {};
+  env.ctx.checkGameFinalNotifications();
+  eq(rowsOf(env, 'UpsetHistory').find(r => r.teamName === 'TEAM2').hit, true);
+  const gid = rowsOf(env, 'Games').find(g => g.espnEventId === 'E100').gameId;
+  ok(env.call('adminOverrideResult', { adminId: 'p1', gameId: gid, awayScore: 10, homeScore: 24 }).ok);
+  env.ctx._sheetDataCache = {};
+  const uh = rowsOf(env, 'UpsetHistory').filter(r => r.teamName === 'TEAM2');
+  eq(uh.length, 1, 'replaced, not duplicated'); eq(uh[0].hit, false); eq(Number(uh[0].upsetPts), 0);
+});
+
 test('results email shout-outs: Upset of the Week (biggest hit) and Faded the crowd (covered against 80%+)', () => {
   const env = loadBackend(); const { kickoff } = seedLeague(env);
   const pl = env.ss.getSheetByName('Players'), hdr = pl._data[0];

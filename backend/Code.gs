@@ -1,4 +1,4 @@
-// v29-upset-alerts-nov07  (Code.gs -- must equal CODE_VERSION below; a test checks it)
+// v30-score-sides-dec06  (Code.gs -- must equal CODE_VERSION below; a test checks it)
 /**
  * UPSET SPECIAL LEAGUE — Backend v2 (Google Apps Script)
  * --------------------------------------------------------
@@ -90,7 +90,7 @@ const POINT_VALUES = { round1: 1, quarter: 3, semi: 4, champion: 5 };
 // verify from a live response (added tonight to debug a deployment propagation
 // issue). Every API response includes this as `_version` -- if it's ever
 // missing or stale on a live response, the deployment isn't running current code.
-var CODE_VERSION = 'v29-upset-alerts-nov07';
+var CODE_VERSION = 'v30-score-sides-dec06';
 
 // Actions that never change anything in the cached state (players, season, rotation,
 // games, bowl games/champion/ledger). Every OTHER action busts the state cache on
@@ -2057,8 +2057,9 @@ function autoFetchScoresForWeek(week) {
       const away = competitors.find(c => c.homeAway === 'away');
       if (!home || !away) return;
       const isFinal = comp.status && comp.status.type && comp.status.type.completed;
-      const homeScore = home.score || '';
-      const awayScore = away.score || '';
+      const sides = alignEspnScores_(g, espnTeamName_(home), espnTeamName_(away), home.score || '', away.score || '');
+      const homeScore = sides.home;
+      const awayScore = sides.away;
       if (homeScore !== '' || awayScore !== '' || isFinal) {
         scoreChanges.push({ match: r => r.gameId === g.gameId, updates: {
           finalHomeScore: homeScore,
@@ -6404,11 +6405,13 @@ function apiAdminFetchResults(payload) {
     const away = competitors.find(c => c.homeAway === 'away');
     const isFinal = comp.status && comp.status.type && comp.status.type.completed;
     if (isFinal && home && away) {
+      const sides = alignEspnScores_(g, espnTeamName_(home), espnTeamName_(away), home.score, away.score);
+      const homeT = sides.swapped ? away.team : home.team, awayT = sides.swapped ? home.team : away.team;
       gameChanges.push({ match: r => r.gameId === g.gameId, updates: {
-        finalHomeScore: Number(home.score), finalAwayScore: Number(away.score), isFinal: true,
-        homeLogo: g.homeLogo || extractTeamLogo(home.team), awayLogo: g.awayLogo || extractTeamLogo(away.team)
+        finalHomeScore: Number(sides.home), finalAwayScore: Number(sides.away), isFinal: true,
+        homeLogo: g.homeLogo || extractTeamLogo(homeT), awayLogo: g.awayLogo || extractTeamLogo(awayT)
       } });
-      updates.push({ gameId: g.gameId, found: true, final: true, homeScore: home.score, awayScore: away.score });
+      updates.push({ gameId: g.gameId, found: true, final: true, homeScore: sides.home, awayScore: sides.away });
     } else {
       // even if not final yet, opportunistically save logos if they're missing
       // (guarded: home/away can be missing on malformed ESPN events, which used to throw mid-loop)
@@ -6429,6 +6432,17 @@ function apiAdminFetchResults(payload) {
   return { ok: true, updates };
 }
 
+// ESPN's home/away can differ from the board row -- neutral-site games such as conference
+// championships (2026 Week 14: the board had Indiana @ UCLA, ESPN listed UCLA @ Indiana, and
+// copying scores by position gave UCLA Indiana's 31 and a false Upset Special hit). Scores are
+// matched to the row's teams BY NAME: swapped only when both names match the other side.
+function alignEspnScores_(g, espnHomeTeam, espnAwayTeam, homeScore, awayScore) {
+  var n = function(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); };
+  var swapped = !!n(espnHomeTeam) && n(espnHomeTeam) === n(g.awayTeam) && n(espnAwayTeam) === n(g.homeTeam);
+  return swapped ? { home: awayScore, away: homeScore, swapped: true } : { home: homeScore, away: awayScore, swapped: false };
+}
+function espnTeamName_(c) { return (c && c.team && (c.team.displayName || c.team.name)) || ''; }
+
 // Fetches ESPN events covering the kickoff dates of the given games (max 14-day
 // span, fetched in parallel). Falls back to ESPN's current scoreboard when no game
 // has a usable kickoff date.
@@ -6448,6 +6462,18 @@ function apiAdminOverrideResult(payload) {
   const found = updateRowByMatch(SHEET_NAMES.GAMES, r => r.gameId === payload.gameId, {
     finalHomeScore: Number(payload.homeScore), finalAwayScore: Number(payload.awayScore), isFinal: true
   });
+  // A corrected score after the week was wrapped up must also correct the Trophy Room's
+  // UpsetHistory rows for that week (they were written from the old score).
+  if (found) {
+    try {
+      SpreadsheetApp.flush();
+      invalidateSheetCache(SHEET_NAMES.GAMES);
+      const g = sheetToObjects(SHEET_NAMES.GAMES).find(r => r.gameId === payload.gameId);
+      const week = g ? Number(g.week) : NaN;
+      const board = sheetToObjects(SHEET_NAMES.GAMES).filter(r => Number(r.week) === week && r.source !== 'external');
+      if (board.length && board.every(r => r.isFinal === true || r.isFinal === 'TRUE')) updateUpsetHistoryForWeek(week);
+    } catch (e) { Logger.log('Override: UpsetHistory refresh failed: ' + e.message); }
+  }
   return { ok: found };
 }
 
@@ -6806,11 +6832,13 @@ function apiAdminFetchBowlResults(payload) {
     const away = competitors.find(c => c.homeAway === 'away');
     const isFinal = comp.status && comp.status.type && comp.status.type.completed;
     if (isFinal && home && away) {
+      const sides = alignEspnScores_(g, espnTeamName_(home), espnTeamName_(away), home.score, away.score);
+      const homeT = sides.swapped ? away.team : home.team, awayT = sides.swapped ? home.team : away.team;
       changes.push({ match: r => r.gameId === g.gameId, updates: {
-        finalHomeScore: Number(home.score), finalAwayScore: Number(away.score), isFinal: true,
-        homeLogo: g.homeLogo || extractTeamLogo(home.team), awayLogo: g.awayLogo || extractTeamLogo(away.team)
+        finalHomeScore: Number(sides.home), finalAwayScore: Number(sides.away), isFinal: true,
+        homeLogo: g.homeLogo || extractTeamLogo(homeT), awayLogo: g.awayLogo || extractTeamLogo(awayT)
       } });
-      updates.push({ gameId: g.gameId, found: true, final: true, homeScore: home.score, awayScore: away.score });
+      updates.push({ gameId: g.gameId, found: true, final: true, homeScore: sides.home, awayScore: sides.away });
     } else {
       if (home && away && (!g.homeLogo || !g.awayLogo)) {
         changes.push({ match: r => r.gameId === g.gameId, updates: {
