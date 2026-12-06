@@ -624,7 +624,7 @@ test('admin result override after the week wrapped up re-writes that week UpsetH
   eq(uh.length, 1, 'replaced, not duplicated'); eq(uh[0].hit, false); eq(Number(uh[0].upsetPts), 0);
 });
 
-test('Bowl Bonanza end to end: round 1 against the line, variable size, reversed ESPN listing, straight + upset rows, locks, champion, winners', () => {
+test('Bowl Bonanza end to end: every round against the line, variable size, reversed ESPN listing, straight + upset rows, locks, champion, winners', () => {
   const env = loadBackend(); seedLeague(env);
   const ko = new Date(Date.now() + 10 * DAY).toISOString();
   const bowlRows = () => rowsOf(env, 'BowlGames');
@@ -697,20 +697,27 @@ test('Bowl Bonanza end to end: round 1 against the line, variable size, reversed
   ok(env.call('submitBowlChampion', { playerId: 'p2', teamPicked: 'Oregon' }).ok);
   eq(rowsOf(env, 'BowlChampion').filter(c => c.playerId === 'p2').length, 1);
   ok(env.call('submitBowlChampion', { playerId: 'p3', teamPicked: 'Navy' }).ok);
+  // semis are against the line too (both favorites -3): p2 takes the favorites, p3 the dogs
+  const semis = bowlRows().filter(g => g.phase === 'semi');
+  ok(env.call('submitBowlPicks', { phase: 'semi', playerId: 'p2', picks: semis.map(g => ({ gameId: g.gameId, pickedTeam: g.homeTeam })) }).ok);
+  ok(env.call('submitBowlPicks', { phase: 'semi', playerId: 'p3', picks: semis.map(g => ({ gameId: g.gameId, pickedTeam: g.awayTeam })) }).ok);
   const bs = env.ss.getSheetByName('BowlGames');
   bs._data.slice(1).forEach(row => { if (row[bh.indexOf('phase')] === 'semi') row[bh.indexOf('kickoff')] = new Date(Date.now() - 60000).toISOString(); });
   env.ctx._sheetDataCache = {};
   ok(env.call('submitBowlChampion', { playerId: 'p2', teamPicked: 'Tulane' }).ok === false, 'champion locked at the first semi');
   ok(env.call('submitBowlChampion', { playerId: 'p2', teamPicked: 'Oregon' }).ok, 'unchanged re-send is fine');
   // standings + Trophy Room winners use the same scoring. Round 1 is against the line: p2 = 1 (Oregon covers;
-  // Tulane didn't) + 3.5 upset + 5 champion; p3 = 2 (Alabama, Navy cover)
+  // Tulane didn't) + 3.5 upset + 4 (Navy semi) + 5 champion; p3 = 2 (Alabama, Navy cover) + 4 (Oregon semi)
+  // Tulane wins by 1 (Oregon covers), Navy by 10 (Navy covers): 4 pts each
+  ok(env.call('adminOverrideBowlResult', { adminId: 'p1', gameId: semis[0].gameId, awayScore: 20, homeScore: 21 }).ok);
+  ok(env.call('adminOverrideBowlResult', { adminId: 'p1', gameId: semis[1].gameId, awayScore: 10, homeScore: 20 }).ok);
   env.ctx.setSeasonConfig('bowlChampionWinner', 'Oregon');
   env.ctx._sheetDataCache = {};
   const stand = env.ctx.computeBowlStandings();
-  eq(stand[0].playerId, 'p2'); eq(stand[0].points, 9.5); eq(stand[0].round1Correct, 1);
-  eq(stand.find(s => s.playerId === 'p3').points, 2); eq(stand.find(s => s.playerId === 'p3').round1Correct, 2);
+  eq(stand[0].playerId, 'p2'); eq(stand[0].points, 13.5); eq(stand[0].semiCorrect, 1); eq(stand[0].round1Correct, 1);
+  eq(stand.find(s => s.playerId === 'p3').points, 6); eq(stand.find(s => s.playerId === 'p3').round1Correct, 2);
   const rec = env.call('adminRecordBowlWinners', { adminId: 'p1', year: 2026 });
-  ok(rec.ok); eq(rec.winners[0].teamName, 'TEAM2'); eq(rec.winners[0].points, 9.5); eq(rec.winners.length, 2, 'players with no points are not winners');
+  ok(rec.ok); eq(rec.winners[0].teamName, 'TEAM2'); eq(rec.winners[0].points, 13.5); eq(rec.winners.length, 2, 'players with no points are not winners');
 });
 
 test('season finale: champions + payouts from the full pot, ties pool and split their places, Bowl Bonanza teaser', () => {
