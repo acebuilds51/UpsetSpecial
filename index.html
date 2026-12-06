@@ -499,7 +499,7 @@ table.simple td{ padding:10px 6px; border-bottom:1px solid var(--hairline-soft);
 // owner can see at a glance whether a phone is running the latest version.
 // v14.0 (2026-09-29): Cloudflare front door, safe pick-save retries, picker screen keeps
 // selections, update banner on resume, This Week fits on phones.
-const VERSION = 'v15.8';
+const VERSION = 'v15.9';
 
 const CONFIG = {
   // Cloudflare front door (worker/, docs/cloudflare-front-door-plan.md): passes every request to
@@ -960,7 +960,7 @@ async function boot() {
           State.picks    = unpackPicks(c);
           State.ledger   = c.ledger   || [];
           State.bowlGames    = c.bowlGames    || [];
-          State.bowlPicks    = c.bowlPicks    || [];
+          State.bowlPicks    = unpackBowlPicks(c);
           State.bowlChampion = c.bowlChampion || [];
           State.bowlLedger   = c.bowlLedger   || [];
           State.snapshotCount = c.snapshotCount || 0;
@@ -1156,7 +1156,7 @@ async function _doRefreshState() {
   State.picks = unpackPicks(data);
   State.ledger = data.ledger || [];
   State.bowlGames = data.bowlGames || [];
-  State.bowlPicks = data.bowlPicks || [];
+  State.bowlPicks = unpackBowlPicks(data);
   State.bowlChampion = data.bowlChampion || [];
   State.bowlLedger = data.bowlLedger || [];
   State.snapshotCount = data.snapshotCount || 0;
@@ -5557,11 +5557,26 @@ const BOWL_PHASE_LABELS = { round1: 'First Round', quarter: 'Quarter Round', sem
 const BOWL_PHASE_POINTS = { round1: 1, quarter: 3, semi: 4, champion: 5 };
 
 function getBowlGamesForPhase(phase) { return (State.bowlGames || []).filter(g => g.phase === phase); }
+// "locked" on a bowl game row = the commissioner posted it (picks open), not kickoff.
+// (isGameLocked was deleted with the old regular-season code in Jul, which broke every bowl screen.)
+function isBowlGamePosted_(g) { return g.locked === true || g.locked === 'TRUE'; }
 function isBowlPhasePosted(phase) {
   const games = getBowlGamesForPhase(phase);
-  return games.length > 0 && games.every(isGameLocked);
+  return games.length > 0 && games.every(isBowlGamePosted_);
 }
 function getMyBowlPicksForPhase(phase) { return (State.bowlPicks || []).filter(p => p.phase === phase && p.playerId === State.player.id); }
+// Bowl picks arrive packed (bowlPicksCompact, see compactBowlPicks_ in Code.gs).
+function unpackBowlPicks(d) {
+  if (!d) return [];
+  const c = d.bowlPicksCompact;
+  if (!c || !Array.isArray(c.r)) return Array.isArray(d.bowlPicks) ? d.bowlPicks : [];
+  return c.r.map(row => ({ phase: c.ph[row[0]], playerId: c.p[row[1]], gameId: c.g[row[2]], pickedTeam: c.t[row[3]], isUpset: !!(row[4] & 1), isAutoDefault: !!(row[4] & 2) }));
+}
+// The 5-point Champion pick locks with the Semifinals (5 min before the first one kicks off).
+function isBowlChampionLocked_() {
+  const semis = getBowlGamesForPhase('semi');
+  return semis.some(g => isGamePickLocked(g));
+}
 function getMyBowlChampionPick() { return (State.bowlChampion || []).find(c => c.playerId === State.player.id); }
 
 /* ============================================================
@@ -6922,14 +6937,14 @@ function renderRules(content) {
       <p class="helptext" style="line-height:1.7;">
         The Bowl Bonanza is a separate contest running through bowl season.
         Entry fee is <strong style="color:var(--text);">$${bowlFee} per player</strong>, paid separately from the regular season fee.
-        All 43 players participate. The contest runs in three phases as the bowl schedule progresses.
+        Every league member can join. The contest runs in three phases as the bowl schedule progresses.
       </p>
     </div>
 
     <div class="card">
-      <div class="card-title">Phase 1 — Bowl Round (41 Games)</div>
+      <div class="card-title">Phase 1 — Bowl Round (Every Bowl Game)</div>
       <p class="helptext" style="line-height:1.7;">
-        Pick a winner against the line for all 41 bowl games. Each correct pick earns
+        Pick a winner against the line for every bowl game (plus the CFP first-round games). Each correct pick earns
         <strong style="color:var(--text);">1 point</strong>. You also get
         <strong style="color:var(--gold);">2 Upset Special picks</strong> — designate any two underdogs
         for bonus points equal to their spread if they win outright.
@@ -7038,10 +7053,12 @@ function renderBowlPhaseTab(el, phase) {
 
   const existingPicks = getMyBowlPicksForPhase(phase);
   if (existingPicks.length > 0 && Object.keys(_bowlDraftPicks).filter(gid => games.find(g => g.gameId === gid)).length === 0) {
+    // a flagged game is saved as TWO rows (its straight pick + the upset row): merge them
     existingPicks.forEach(p => {
       const isUpset = p.isUpset === true || p.isUpset === 'TRUE';
-      _bowlDraftPicks[p.gameId] = { pickedTeam: p.pickedTeam, isUpset };
-      if (isUpset && !_bowlUpsetGameIds.includes(p.gameId)) _bowlUpsetGameIds.push(p.gameId);
+      const d = _bowlDraftPicks[p.gameId] || (_bowlDraftPicks[p.gameId] = {});
+      if (!d.pickedTeam || isUpset) d.pickedTeam = p.pickedTeam;
+      if (isUpset) { d.isUpset = true; if (!_bowlUpsetGameIds.includes(p.gameId)) _bowlUpsetGameIds.push(p.gameId); }
     });
   }
 
@@ -7154,14 +7171,18 @@ function renderBowlGamesList(games, phase, expectedUpsets) {
 }
 
 async function submitBowlPicksForPhase(phase, games, expectedUpsets) {
-  const picks = games.map(g => {
+  // One straight pick per game; a game flagged as an Upset Special ALSO sends an upset row
+  // (the server expects every game's straight pick plus the 2 upset rows).
+  const straight = games.map(g => {
     const d = _bowlDraftPicks[g.gameId];
-    return (d && d.pickedTeam) ? { gameId: g.gameId, pickedTeam: d.pickedTeam, isUpset: !!d.isUpset } : null;
+    return (d && d.pickedTeam) ? { gameId: g.gameId, pickedTeam: d.pickedTeam, isUpset: false } : null;
   }).filter(Boolean);
+  const upsets = games.filter(g => _bowlDraftPicks[g.gameId] && _bowlDraftPicks[g.gameId].isUpset)
+    .map(g => ({ gameId: g.gameId, pickedTeam: underdogOf(g), isUpset: true }));
+  const picks = straight.concat(upsets);
 
-  if (picks.length !== games.length) { showToast(`Pick all ${games.length} games before submitting`, 'error'); return; }
-  const upsetCount = picks.filter(p => p.isUpset).length;
-  if (upsetCount !== expectedUpsets) { showToast(`This phase requires exactly ${expectedUpsets} Upset Special pick(s)`, 'error'); return; }
+  if (straight.length !== games.length) { showToast(`Pick all ${games.length} games before submitting`, 'error'); return; }
+  if (upsets.length !== expectedUpsets) { showToast(`This phase requires exactly ${expectedUpsets} Upset Special pick(s)`, 'error'); return; }
 
   const btn = document.getElementById('submit-bowl-picks-btn');
   btn.innerHTML = '<span class="spinner" style="border-top-color:#1A1206;"></span>';
@@ -7183,15 +7204,21 @@ function renderBowlChampionTab(el) {
   const teams = [];
   semiGames.forEach(g => { teams.push(g.awayTeam); teams.push(g.homeTeam); });
   const myPick = getMyBowlChampionPick();
+  const champLocked = isBowlChampionLocked_();
+  const firstSemi = semiGames.map(g => g.kickoff).filter(Boolean).sort()[0];
+  const lockAt = firstSemi ? new Date(new Date(firstSemi).getTime() - 5 * 60000).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
 
   el.innerHTML = `
     <div class="champion-card">
       <div class="phase-badge" style="margin-bottom:10px;">National Champion <span class="phase-pts">5 pts</span></div>
-      <p class="helptext" style="margin-bottom:12px;">Pick the team you think wins it all.</p>
-      ${teams.map(t => `<div class="champion-team-pick ${myPick && myPick.teamPicked === t ? 'selected' : ''}" data-team="${escapeHtml(t)}">${escapeHtml(t)}</div>`).join('')}
-      <button class="btn btn-gold btn-block" id="submit-champion-btn" style="margin-top:10px;">${myPick ? 'Update Pick' : 'Submit Pick'}</button>
+      <p class="helptext" style="margin-bottom:12px;">${champLocked
+        ? `Champion picks are locked${myPick ? ` &mdash; yours: <strong>${escapeHtml(myPick.teamPicked)}</strong>` : ' &mdash; you did not make one'}.`
+        : `Pick the team you think wins it all. Locks when the Semifinals start${lockAt ? ` (${escapeHtml(lockAt)})` : ''}.`}</p>
+      ${teams.map(t => `<div class="champion-team-pick ${myPick && myPick.teamPicked === t ? 'selected' : ''}" data-team="${escapeHtml(t)}" style="${champLocked ? 'opacity:0.55; cursor:default;' : ''}">${escapeHtml(t)}</div>`).join('')}
+      ${champLocked ? '' : `<button class="btn btn-gold btn-block" id="submit-champion-btn" style="margin-top:10px;">${myPick ? 'Update Pick' : 'Submit Pick'}</button>`}
     </div>
   `;
+  if (champLocked) return;
   let selectedTeam = myPick ? myPick.teamPicked : null;
   el.querySelectorAll('.champion-team-pick').forEach(div => {
     div.onclick = () => {
@@ -7258,13 +7285,13 @@ function renderBowlStandingsTab(el) {
           <div class="standing-rank">${i + 1}</div>
           <div style="flex:1;">
             <div class="standing-name">${escapeHtml(s.teamName || s.name)}${s.championCorrect ? ' 🏆' : ''}</div>
-            <div class="standing-meta">${s.round1Correct}/41 first round &middot; ${s.upsetWins}/2 upsets hit</div>
+            <div class="standing-meta">${s.round1Correct}/${getBowlGamesForPhase('round1').length} first round &middot; ${s.upsetWins}/2 upsets hit</div>
           </div>
           <div class="standing-points ${i === 0 ? 'pulse-update' : ''}">${s.points % 1 === 0 ? s.points : s.points.toFixed(1)}</div>
         </div>
       `).join('')}
     </div>
-    <p class="helptext" style="text-align:center;">Tiebreaker: most correct picks among the 41 first-round games.</p>
+    <p class="helptext" style="text-align:center;">Tiebreaker: most correct First Round picks.</p>
   `;
 }
 </script>
@@ -8607,7 +8634,8 @@ function renderAdminSeason(el) {
 function renderAdminBowl(el) {
   const phase = State.season.bowlCurrentPhase || 'round1';
   const phaseTabs = ['round1', 'quarter', 'semi', 'resolve'];
-  const labels = { round1: 'First Round (41)', quarter: 'Quarter Round (4)', semi: 'Semis (2) + Champ', resolve: 'Resolve Champion' };
+  const r1 = getBowlGamesForPhase('round1').length;
+  const labels = { round1: 'First Round' + (r1 ? ` (${r1})` : ''), quarter: 'Quarter Round (4)', semi: 'Semis (2) + Champ', resolve: 'Resolve Champion' };
   if (!window._bowlAdminTab) window._bowlAdminTab = 'round1';
 
   el.innerHTML = `
@@ -8753,31 +8781,40 @@ async function renderAdminCareer(el) {
 function renderAdminBowlPhaseSetup(el, phase) {
   const games = getBowlGamesForPhase(phase);
   const posted = isBowlPhasePosted(phase);
-  const expectedCounts = { round1: 41, quarter: 4, semi: 2 };
-  const expected = expectedCounts[phase];
+  // Quarter/Semi are fixed brackets; the First Round is however many bowls (+ CFP first-round
+  // games) ESPN lists that year -- 40 in 2026-27 -- so its list grows/shrinks as needed.
+  const expectedCounts = { quarter: 4, semi: 2 };
+  const expected = expectedCounts[phase] || 0;
 
   if (games.length === 0) {
-    if (!window._bowlSetupDraft || window._bowlSetupDraft.length !== expected) {
+    if (!window._bowlSetupDraft || window._bowlSetupDraftPhase !== phase || (expected && window._bowlSetupDraft.length !== expected)) {
       window._bowlSetupDraft = Array.from({ length: expected }, () => ({ awayTeam: '', homeTeam: '' }));
+      window._bowlSetupDraftPhase = phase;
     }
+    const y = Number(State.season.year) || new Date().getFullYear();
     el.innerHTML = `
       <div class="card">
         <div class="card-title">Set Up ${labelForPhase(phase)} Matchups</div>
         ${phase === 'round1' ? `
-          <p class="helptext" style="margin-bottom:10px;">Enter all 41 bowl matchups below, or pull the schedule from ESPN by date range first to speed this up.</p>
+          <p class="helptext" style="margin-bottom:10px;">Pull the schedule from ESPN, then remove anything that is not a First Round game &mdash; the CFP <strong>quarterfinals, semifinals and title game</strong> belong to the later rounds (ESPN's label is shown under each game). Add any game ESPN missed by hand.</p>
           <div class="row2">
-            <div class="field"><label>Start Date</label><input type="date" id="round1-start-date"></div>
-            <div class="field"><label>End Date</label><input type="date" id="round1-end-date"></div>
+            <div class="field"><label>Start Date</label><input type="date" id="round1-start-date" value="${y}-12-12"></div>
+            <div class="field"><label>End Date</label><input type="date" id="round1-end-date" value="${y + 1}-01-03"></div>
           </div>
           <button class="btn btn-ghost btn-block" id="pull-bowl-schedule-btn" style="margin-bottom:10px;">Pull Bowl Schedule from ESPN</button>
-        ` : `<p class="helptext" style="margin-bottom:10px;">Enter the ${expected} matchups for this round once the previous round's winners are known.</p>`}
+        ` : `<p class="helptext" style="margin-bottom:10px;">Enter the ${expected} matchups for this round once the previous round's winners are known. Use ESPN's team names (e.g. "Ohio State Buckeyes") so lines and scores match.</p>`}
       </div>
       <div id="bowl-setup-games"></div>
-      <button class="btn btn-primary btn-block" id="save-bowl-games-btn">Save ${expected} Matchups</button>
+      ${phase === 'round1' ? '<button class="btn btn-ghost btn-block" id="add-bowl-game-btn" style="margin-bottom:6px;">+ Add a Game</button>' : ''}
+      <button class="btn btn-primary btn-block" id="save-bowl-games-btn">Save ${phase === 'round1' ? window._bowlSetupDraft.length : expected} Matchups</button>
     `;
     renderBowlSetupGames(phase, expected);
     if (phase === 'round1') {
-      document.getElementById('pull-bowl-schedule-btn').onclick = () => pullBowlScheduleFromEspn(phase, expected);
+      document.getElementById('pull-bowl-schedule-btn').onclick = () => pullBowlScheduleFromEspn(phase);
+      document.getElementById('add-bowl-game-btn').onclick = () => {
+        window._bowlSetupDraft.push({ awayTeam: '', homeTeam: '' });
+        renderBowlSetupGames(phase, expected);
+      };
     }
     document.getElementById('save-bowl-games-btn').onclick = () => saveBowlGamesSetup(phase);
     return;
@@ -8796,7 +8833,7 @@ function renderAdminBowlPhaseSetup(el, phase) {
       </div>
       <div class="card">
         <button class="btn btn-danger btn-block" id="reset-phase-btn">Clear &amp; Re-enter This Phase's Matchups</button>
-        <p class="helptext" style="margin-top:8px;">Use this once this round's games are fully scored and you're ready to move to the next round.</p>
+        <p class="helptext" style="margin-top:8px;"><strong>Only to fix a mistake.</strong> This permanently deletes this round's games AND everyone's picks and points for it. To move on, just set up the next round on its own tab &mdash; never clear a finished round.</p>
       </div>
     `}
   `;
@@ -8840,7 +8877,7 @@ function renderAdminBowlPhaseSetup(el, phase) {
     };
     document.getElementById('reset-phase-btn').onclick = async () => {
       const warningExtra = phase === 'semi' ? ' This will also clear everyone\'s Champion picks since they depend on the Semifinal teams.' : '';
-      if (!confirm(`This permanently clears all ${labelForPhase(phase)} games and picks so you can enter the next round.${warningExtra} Continue?`)) return;
+      if (!confirm(`This permanently deletes all ${labelForPhase(phase)} games AND everyone's picks and points for them.${warningExtra} Only do this to fix a mistake -- the next round is set up on its own tab. Continue?`)) return;
       try {
         await api('adminClearBowlPhase', { adminId: State.player.id, phase });
         showToast(`${labelForPhase(phase)} cleared — re-enter matchups when ready`, 'success');
@@ -8856,21 +8893,40 @@ function labelForPhase(phase) { return BOWL_PHASE_LABELS[phase] || phase; }
 
 function renderBowlSetupGames(phase, count) {
   const wrap = document.getElementById('bowl-setup-games');
+  const canRemove = phase === 'round1';
   wrap.innerHTML = window._bowlSetupDraft.map((g, i) => `
     <div class="card" style="padding:10px 14px;">
-      <div class="helptext" style="margin-bottom:4px; font-weight:700;">GAME ${i + 1}</div>
+      <div class="flex-between" style="margin-bottom:4px;">
+        <div class="helptext" style="font-weight:700;">GAME ${i + 1}${g.kickoff ? ' &middot; ' + escapeHtml(new Date(g.kickoff).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })) : ''}</div>
+        ${canRemove ? `<button class="btn btn-ghost btn-sm bowl-setup-remove" data-idx="${i}" style="padding:2px 10px;">✕ Remove</button>` : ''}
+      </div>
+      ${g.note ? `<div class="helptext" style="margin-bottom:6px; ${/playoff|quarterfinal|semifinal|championship/i.test(g.note) && !/first round/i.test(g.note) ? 'color:var(--loss); font-weight:700;' : ''}">${escapeHtml(g.note)}</div>` : ''}
       <div class="row2">
         <input type="text" value="${escapeHtml(g.awayTeam)}" data-idx="${i}" data-field="awayTeam" placeholder="Away team" style="padding:8px; border-radius:7px; border:1.5px solid var(--hairline); background:var(--surface-2); color:var(--text);">
         <input type="text" value="${escapeHtml(g.homeTeam)}" data-idx="${i}" data-field="homeTeam" placeholder="Home team" style="padding:8px; border-radius:7px; border:1.5px solid var(--hairline); background:var(--surface-2); color:var(--text);">
       </div>
     </div>
-  `).join('');
+  `).join('') || '<div class="empty-state"><p>No matchups yet &mdash; pull them from ESPN or add them by hand.</p></div>';
   wrap.querySelectorAll('input').forEach(inp => {
-    inp.oninput = () => { window._bowlSetupDraft[Number(inp.dataset.idx)][inp.dataset.field] = inp.value; };
+    inp.oninput = () => {
+      const d = window._bowlSetupDraft[Number(inp.dataset.idx)];
+      d[inp.dataset.field] = inp.value;
+      d.espnEventId = ''; // edited by hand: re-matched by team name when lines are fetched
+    };
   });
+  wrap.querySelectorAll('.bowl-setup-remove').forEach(btn => {
+    btn.onclick = () => {
+      window._bowlSetupDraft.splice(Number(btn.dataset.idx), 1);
+      renderBowlSetupGames(phase, count);
+      const save = document.getElementById('save-bowl-games-btn');
+      if (save) save.textContent = `Save ${window._bowlSetupDraft.length} Matchups`;
+    };
+  });
+  const save = document.getElementById('save-bowl-games-btn');
+  if (save && phase === 'round1') save.textContent = `Save ${window._bowlSetupDraft.length} Matchups`;
 }
 
-async function pullBowlScheduleFromEspn(phase, expected) {
+async function pullBowlScheduleFromEspn(phase) {
   const start = document.getElementById('round1-start-date').value;
   const end = document.getElementById('round1-end-date').value;
   if (!start || !end) { showToast('Pick a start and end date first', 'error'); return; }
@@ -8885,11 +8941,15 @@ async function pullBowlScheduleFromEspn(phase, expected) {
       showToast('No games found in that date range. Enter matchups manually below.', 'error');
       return;
     }
-    // populate as many draft slots as we found, up to the expected count; admin can edit/trim afterward
-    const found = data.games.slice(0, expected);
-    window._bowlSetupDraft = Array.from({ length: expected }, (_, i) => found[i] ? { awayTeam: found[i].awayTeam, homeTeam: found[i].homeTeam } : { awayTeam: '', homeTeam: '' });
-    renderBowlSetupGames(phase, expected);
-    showToast(`Pulled ${found.length} games — review and edit before saving`, 'success');
+    // every game found, in kickoff order, with ESPN's id/kickoff/logos kept (so lines and scores
+    // match by id) and its label ("CFP Quarterfinal at the Rose Bowl") shown for trimming
+    const found = data.games.slice().sort((a, b) => new Date(a.kickoff) - new Date(b.kickoff));
+    window._bowlSetupDraft = found.map(g => ({ awayTeam: g.awayTeam, homeTeam: g.homeTeam, espnEventId: g.espnEventId, kickoff: g.kickoff,
+      homeLogo: g.homeLogo, awayLogo: g.awayLogo, note: g.note || '' }));
+    window._bowlSetupDraftPhase = phase;
+    renderBowlSetupGames(phase, 0);
+    const later = found.filter(g => /quarterfinal|semifinal|national championship/i.test(g.note || '')).length;
+    showToast(`Pulled ${found.length} games${later ? ` — remove the ${later} marked in red (later CFP rounds)` : ''}, then save`, 'success');
   } catch (e) {
   } finally {
     btn.innerHTML = 'Pull Bowl Schedule from ESPN';
@@ -8897,7 +8957,9 @@ async function pullBowlScheduleFromEspn(phase, expected) {
 }
 
 async function saveBowlGamesSetup(phase) {
-  const cleaned = window._bowlSetupDraft.map((g, i) => ({ slot: i + 1, awayTeam: g.awayTeam.trim(), homeTeam: g.homeTeam.trim() }));
+  const cleaned = window._bowlSetupDraft.map((g, i) => ({ slot: i + 1, awayTeam: String(g.awayTeam || '').trim(), homeTeam: String(g.homeTeam || '').trim(),
+    espnEventId: g.espnEventId || '', kickoff: g.kickoff || '', homeLogo: g.homeLogo || '', awayLogo: g.awayLogo || '' }));
+  if (!cleaned.length) { showToast('Add at least one matchup', 'error'); return; }
   if (cleaned.some(g => !g.awayTeam || !g.homeTeam)) { showToast('Fill in every matchup before saving', 'error'); return; }
   const btn = document.getElementById('save-bowl-games-btn');
   btn.innerHTML = '<span class="spinner" style="border-top-color:#fff;"></span>';

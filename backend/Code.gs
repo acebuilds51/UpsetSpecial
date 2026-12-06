@@ -1,4 +1,4 @@
-// v31-season-finale-dec06  (Code.gs -- must equal CODE_VERSION below; a test checks it)
+// v32-bowl-ready-dec06  (Code.gs -- must equal CODE_VERSION below; a test checks it)
 /**
  * UPSET SPECIAL LEAGUE — Backend v2 (Google Apps Script)
  * --------------------------------------------------------
@@ -90,7 +90,7 @@ const POINT_VALUES = { round1: 1, quarter: 3, semi: 4, champion: 5 };
 // verify from a live response (added tonight to debug a deployment propagation
 // issue). Every API response includes this as `_version` -- if it's ever
 // missing or stale on a live response, the deployment isn't running current code.
-var CODE_VERSION = 'v31-season-finale-dec06';
+var CODE_VERSION = 'v32-bowl-ready-dec06';
 
 // Actions that never change anything in the cached state (players, season, rotation,
 // games, bowl games/champion/ledger). Every OTHER action busts the state cache on
@@ -1799,10 +1799,14 @@ function apiGetState(payload) {
     // Current app: picks arrive packed ~10x smaller (see compactPicks_), served from a
     // cache that every write to Picks/Ledger/BowlPicks busts -- so a typical app load
     // does no spreadsheet reads at all. Slow runs are what make Google lose the reply.
+    // Bowl picks are packed too (bowlPicksCompact; ~56 players x 42 rows plain would add
+    // ~450KB to a reply Google already drops at ~440KB). bowlPicks stays an empty list for
+    // older app versions, whose bowl screens predate the round-1 fixes anyway.
     var bundle = getPicksBundle_(currentWeekOf_(shared));
     shared.picksCompact = bundle.picksCompact;
     shared.ledger = bundle.ledger;
-    shared.bowlPicks = bundle.bowlPicks;
+    shared.bowlPicks = [];
+    shared.bowlPicksCompact = bundle.bowlPicksCompact;
   } else {
     // Older cached app versions: plain lists read fresh, until they update. Counted per
     // day (nightly diagnostics) -- once it stays at 0 this form can be retired.
@@ -1825,7 +1829,7 @@ function apiGetState(payload) {
 // re-read the whole Picks tab -- the biggest sheet -- on every other run even with
 // nothing changed. Then it lives as long as the state cache and keepWarm refreshes
 // both on the same hourly safety-net schedule (STATE_MAX_AGE_WATCHED_MS).
-var PICKS_BUNDLE_KEY = 'picksBundle_v1';
+var PICKS_BUNDLE_KEY = 'picksBundle_v2'; // v2: bowl picks packed (bowlPicksCompact)
 var PICKS_BUNDLE_TTL = 600;
 var PICKS_BUNDLE_TTL_WATCHED = 4200;
 
@@ -1931,8 +1935,25 @@ function buildPicksBundle_(currentWeek) {
     week: currentWeek,
     picksCompact: compactPicks_(slimPicksForClient_(sheetToObjects(SHEET_NAMES.PICKS), currentWeek)),
     ledger: sheetToObjects(SHEET_NAMES.LEDGER).map(withoutRow_),
-    bowlPicks: sheetToObjects(SHEET_NAMES.BOWL_PICKS).map(withoutRow_)
+    bowlPicksCompact: compactBowlPicks_(sheetToObjects(SHEET_NAMES.BOWL_PICKS))
   };
+}
+
+// Bowl picks packed like compactPicks_: { v, ph, p, g, t, r: [[phaseIdx, playerIdx, gameIdx,
+// teamIdx, flags(1 upset, 2 auto-default)]] } <-> unpackBowlPicks() in index.html.
+function compactBowlPicks_(picks) {
+  var lists = { ph: [], p: [], g: [], t: [] }, index = { ph: {}, p: {}, g: {}, t: {} };
+  var idx = function(kind, val) {
+    val = val == null ? '' : String(val);
+    if (!(val in index[kind])) { index[kind][val] = lists[kind].length; lists[kind].push(val); }
+    return index[kind][val];
+  };
+  var truthy = function(v) { return v === true || v === 'TRUE' || v === 'true'; };
+  var rows = (picks || []).map(function(pk) {
+    return [idx('ph', pk.phase), idx('p', pk.playerId), idx('g', pk.gameId), idx('t', pk.pickedTeam),
+      (truthy(pk.isUpset) ? 1 : 0) | (truthy(pk.isAutoDefault) ? 2 : 0)];
+  });
+  return { v: 1, ph: lists.ph, p: lists.p, g: lists.g, t: lists.t, r: rows };
 }
 
 function withoutRow_(r) { var o = Object.assign({}, r); delete o._row; return o; }
@@ -2591,6 +2612,8 @@ function apiFetchEspnGamesByDateRange(payload) {
     if (!home || !away) return null;
     return {
       espnEventId: ev.id, awayTeam: away.team.displayName, homeTeam: home.team.displayName, kickoff: ev.date || comp.date || '',
+      // e.g. 'College Football Playoff Quarterfinal at the Rose Bowl' -- so the admin can tell bowls from CFP rounds
+      note: (comp.notes && comp.notes[0] && comp.notes[0].headline) || '',
       homeLogo: extractTeamLogo(home.team), awayLogo: extractTeamLogo(away.team)
     };
   }).filter(Boolean);
@@ -3606,44 +3629,12 @@ function apiAdminRecordBowlWinners(payload) {
   requireAdmin(payload);
   var year = Number(payload.year || getSeasonConfig().year || new Date().getFullYear());
 
-  // Compute Bowl Bonanza standings from BowlPicks + BowlGames
-  var players = sheetToObjects(SHEET_NAMES.PLAYERS).filter(function(p) { return p.active === true || p.active === 'TRUE'; });
-  var bowlGames = sheetToObjects('BowlGames').filter(function(g) { return g.isFinal === true || g.isFinal === 'TRUE'; });
-  var bowlPicks = sheetToObjects(SHEET_NAMES.BOWL_PICKS);
-  var bowlChamp = sheetToObjects(SHEET_NAMES.BOWL_CHAMPION);
-
-  // Build game result map
-  var gameResults = {};
-  bowlGames.forEach(function(g) {
-    var awayScore = Number(g.finalAwayScore) || 0;
-    var homeScore = Number(g.finalHomeScore) || 0;
-    gameResults[g.gameId] = awayScore > homeScore ? g.awayTeam : g.homeTeam;
-  });
-
-  // Score each player
-  var standings = players.map(function(player) {
-    var myPicks = bowlPicks.filter(function(pk) { return pk.playerId === player.id; });
-    var pts = 0;
-    myPicks.forEach(function(pk) {
-      var winner = gameResults[pk.gameId];
-      if (!winner) return;
-      var isUpset = pk.isUpset === true || pk.isUpset === 'TRUE';
-      var game = bowlGames.find(function(g) { return g.gameId === pk.gameId; });
-      if (isUpset) {
-        var dog = game && (game.favorite === game.homeTeam ? game.awayTeam : game.homeTeam);
-        if (String(pk.pickedTeam) === winner && winner === dog) pts += Number(game.spread) || 0;
-      } else {
-        if (String(pk.pickedTeam) === winner) pts += 1;
-      }
-    });
-    // bonus for champion pick
-    var champ = bowlChamp.find(function(c) { return c.playerId === player.id; });
-    if (champ) {
-      var champGame = bowlGames.find(function(g) { return g.isChampionship === true || g.isChampionship === 'TRUE'; });
-      if (champGame && gameResults[champGame.gameId] === String(champ.teamPicked)) pts += 5;
-    }
-    return { playerId: player.id, name: player.name, teamName: player.teamName, points: pts };
-  }).sort(function(a, b) { return b.points - a.points; });
+  // The SAME standings players see (computeBowlStandings: 1/3/4 pts by round, Upset Special
+  // spreads, the 5-pt champion bonus, round-1 tiebreaker), active players with points only.
+  // This used to re-score everything at 1 pt a pick with no champion bonus.
+  var active = {};
+  sheetToObjects(SHEET_NAMES.PLAYERS).forEach(function(p) { if (p.active === true || p.active === 'TRUE') active[p.id] = true; });
+  var standings = computeBowlStandings().filter(function(s) { return active[s.playerId] && Number(s.points) > 0; });
 
   // Write top 3 to BowlWinners
   var ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -6654,17 +6645,25 @@ function computeRegularStandings() {
 function apiAdminSetBowlGames(payload) {
   requireAdmin(payload);
   const phase = payload.phase;
-  const games = payload.games || []; // [{slot, awayTeam, homeTeam}]
-  const expectedCounts = { round1: 41, quarter: 4, semi: 2 };
-  if (expectedCounts[phase] && games.length !== expectedCounts[phase]) {
-    return { ok: false, error: `Phase "${phase}" requires exactly ${expectedCounts[phase]} games.` };
+  const games = payload.games || []; // [{slot, awayTeam, homeTeam, espnEventId?, kickoff?, homeLogo?, awayLogo?}]
+  // The first round is however many bowls + CFP first-round games ESPN lists that year (the
+  // count changes -- 2026-27 has 40), so only the bracket rounds have a fixed size.
+  const exactCounts = { quarter: 4, semi: 2 };
+  if (!games.length) return { ok: false, error: 'Add at least one matchup.' };
+  if (exactCounts[phase] && games.length !== exactCounts[phase]) {
+    return { ok: false, error: `Phase "${phase}" requires exactly ${exactCounts[phase]} games.` };
+  }
+  // Once a phase is posted its games are kept, so saving again would ADD a second set.
+  if (sheetToObjects(SHEET_NAMES.BOWL_GAMES).some(g => g.phase === phase && (g.locked === true || g.locked === 'TRUE'))) {
+    return { ok: false, error: 'This phase is already posted -- its matchups can no longer be replaced.' };
   }
   deleteRowsByMatch(SHEET_NAMES.BOWL_GAMES, g => g.phase === phase && g.locked !== true && g.locked !== 'TRUE');
-  // one batched append (was 41 x ~3 spreadsheet calls for round 1)
+  // one batched append; keeps the ESPN event id / kickoff / logos when the matchup came from the ESPN pull
   appendObjects_(SHEET_NAMES.BOWL_GAMES, games.map((g, idx) => ({
-    phase, slot: g.slot || (idx + 1), gameId: genId('bg'), espnEventId: '',
+    phase, slot: g.slot || (idx + 1), gameId: genId('bg'), espnEventId: g.espnEventId || '',
     awayTeam: g.awayTeam, homeTeam: g.homeTeam, favorite: '', spread: '', source: '',
-    kickoff: '', locked: false, finalAwayScore: '', finalHomeScore: '', isFinal: false, postedAt: ''
+    kickoff: g.kickoff || '', locked: false, finalAwayScore: '', finalHomeScore: '', isFinal: false, postedAt: '',
+    homeLogo: g.homeLogo || '', awayLogo: g.awayLogo || ''
   })));
   setSeasonConfig('bowlCurrentPhase', phase);
   return { ok: true };
@@ -6698,26 +6697,76 @@ function apiAdminFetchBowlEspnLines(payload) {
   requireAdmin(payload);
   const phase = payload.phase;
   const games = sheetToObjects(SHEET_NAMES.BOWL_GAMES).filter(g => g.phase === phase);
-  // bowl/playoff games span many days -- search a generous window if provided, else default scoreboard
-  const events = payload.startDate && payload.endDate
-    ? fetchEspnScoreboardRange(payload.startDate, payload.endDate)
-    : fetchEspnScoreboard();
+  // bowl/playoff games span weeks -- the dates the phase's games are played (or bowl season)
+  const events = bowlEspnEvents_(games, payload);
   const updated = [];
   const changes = [];
   games.forEach(g => {
-    const match = matchEspnEvent(events, g.awayTeam, g.homeTeam);
-    if (match) {
-      changes.push({ match: r => r.gameId === g.gameId, updates: {
-        espnEventId: match.eventId, favorite: match.favorite, spread: match.spread, source: 'espn', kickoff: match.kickoff,
-        homeLogo: match.homeLogo, awayLogo: match.awayLogo
-      } });
-      updated.push({ gameId: g.gameId, favorite: match.favorite, spread: match.spread, matched: true });
+    const m = bowlMatchEvent_(events, g);
+    if (m) {
+      // ESPN often lists a neutral-site game the other way round: map its names onto ours
+      const line = extractEspnLine(m.ev, m.comp, m.home, m.away);
+      const ourHome = m.swapped ? g.awayTeam : g.homeTeam, ourAway = m.swapped ? g.homeTeam : g.awayTeam;
+      const favorite = line.favorite === line.rawHome ? ourHome : line.favorite === line.rawAway ? ourAway : '';
+      const updates = { espnEventId: line.eventId, favorite: favorite, spread: favorite ? line.spread : '', source: favorite ? 'espn' : '',
+        homeLogo: m.swapped ? line.awayLogo : line.homeLogo, awayLogo: m.swapped ? line.homeLogo : line.awayLogo };
+      if (line.kickoff) updates.kickoff = line.kickoff;
+      changes.push({ match: r => r.gameId === g.gameId, updates: updates });
+      updated.push({ gameId: g.gameId, favorite: favorite, spread: updates.spread, matched: true });
     } else {
       updated.push({ gameId: g.gameId, matched: false });
     }
   });
   updateRowsByMatchBatch_(SHEET_NAMES.BOWL_GAMES, changes);
   return { ok: true, updated };
+}
+
+// ESPN events for a bowl phase: the admin's date range if given, else the days the phase's
+// games are played (+/- 1 day), else bowl season (Dec 10 - Jan 24). ESPN's bare default
+// scoreboard is the last regular-season week, which never has the bowls.
+function bowlEspnEvents_(games, payload) {
+  if (payload && payload.startDate && payload.endDate) return fetchEspnScoreboardRange(payload.startDate, payload.endDate);
+  const times = (games || []).map(g => g.kickoff ? new Date(g.kickoff).getTime() : NaN).filter(t => !isNaN(t));
+  let start, end;
+  if (times.length) {
+    start = new Date(Math.min.apply(null, times) - 86400000);
+    end = new Date(Math.max.apply(null, times) + 86400000);
+  } else {
+    const year = Number(getSeasonConfig().year) || new Date().getFullYear();
+    start = new Date(year, 11, 10);
+    end = new Date(year + 1, 0, 24);
+  }
+  if (end - start > 45 * 86400000) end = new Date(start.getTime() + 45 * 86400000);
+  return fetchEspnScoreboardRange(formatYYYYMMDD(start), formatYYYYMMDD(end));
+}
+
+// The ESPN event for one bowl game: by its stored event id, else by team names in EITHER
+// order (bowls are neutral-site and ESPN's home/away often differs from how the game was
+// entered; names may be typed short, e.g. "Ohio State"). swapped = ESPN's home is our away.
+// -> { ev, comp, home, away, swapped } | null
+function bowlMatchEvent_(events, g) {
+  const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const same = (x, y) => !!x && !!y && (x === y || x.indexOf(y) >= 0 || y.indexOf(x) >= 0);
+  const a = norm(g.awayTeam), h = norm(g.homeTeam);
+  const sidesOf = ev => {
+    const comp = ev && ev.competitions && ev.competitions[0];
+    if (!comp) return null;
+    const home = (comp.competitors || []).find(c => c.homeAway === 'home');
+    const away = (comp.competitors || []).find(c => c.homeAway === 'away');
+    if (!home || !away) return null;
+    const hn = norm(espnTeamName_(home)), an = norm(espnTeamName_(away));
+    const straight = same(hn, h) && same(an, a), reversed = same(hn, a) && same(an, h);
+    return { ev: ev, comp: comp, home: home, away: away, straight: straight, reversed: reversed };
+  };
+  if (g.espnEventId) {
+    const byId = sidesOf(events.find(e => String(e.id) === String(g.espnEventId)));
+    if (byId) return { ev: byId.ev, comp: byId.comp, home: byId.home, away: byId.away, swapped: !byId.straight && byId.reversed };
+  }
+  for (const ev of events) {
+    const s = sidesOf(ev);
+    if (s && (s.straight || s.reversed)) return { ev: s.ev, comp: s.comp, home: s.home, away: s.away, swapped: !s.straight };
+  }
+  return null;
 }
 
 function apiAdminOverrideBowlLine(payload) {
@@ -6750,28 +6799,42 @@ function apiSubmitBowlPicks(payload) {
   if (phaseGames.length === 0 || phaseGames.some(g => g.locked !== true && g.locked !== 'TRUE')) {
     return { ok: false, error: 'This phase is not posted yet.' };
   }
-  const expectedCounts = { round1: 41, quarter: 4, semi: 2 };
+  // One straight pick for EVERY game in the phase (the count is the phase's own -- round 1
+  // varies by year), plus the round-1 Upset Specials as extra rows (an upset game has both a
+  // straight pick and an upset row).
   const expectedUpsets = { round1: 2, quarter: 0, semi: 0 };
   const straightPicks = picks.filter(p => !p.isUpset);
-  if (straightPicks.length !== expectedCounts[phase]) {
-    return { ok: false, error: `You must submit a pick for all ${expectedCounts[phase]} games.` };
+  const straightIds = {};
+  straightPicks.forEach(p => { straightIds[p.gameId] = true; });
+  if (straightPicks.length !== phaseGames.length || phaseGames.some(g => !straightIds[g.gameId])) {
+    return { ok: false, error: `You must submit a pick for all ${phaseGames.length} games.` };
   }
   const upsetPicks = picks.filter(p => p.isUpset);
-  if (upsetPicks.length !== expectedUpsets[phase]) {
-    return { ok: false, error: `This phase requires exactly ${expectedUpsets[phase]} Upset Special picks.` };
+  if (upsetPicks.length !== (expectedUpsets[phase] || 0) ||
+      upsetPicks.some((p, i) => upsetPicks.findIndex(q => q.gameId === p.gameId) !== i)) {
+    return { ok: false, error: `This phase requires exactly ${expectedUpsets[phase] || 0} Upset Special picks, on different games.` };
   }
   const now = new Date();
   const existingPicksForPlayer = sheetToObjects(SHEET_NAMES.BOWL_PICKS).filter(ep => ep.phase === phase && ep.playerId === playerId);
   for (const p of picks) {
     const g = phaseGames.find(pg => pg.gameId === p.gameId);
-    if (!g) continue;
-    const existing = existingPicksForPlayer.find(ep => ep.gameId === p.gameId);
+    if (!g) return { ok: false, error: 'One of your picks is for a game that is not in this round.' };
+    // a game has a straight row AND (if flagged) an upset row -- compare like with like
+    const existing = existingPicksForPlayer.find(ep => ep.gameId === p.gameId && (ep.isUpset === true || ep.isUpset === 'TRUE') === !!p.isUpset);
     const isUnchanged = existing && existing.pickedTeam === p.pickedTeam && (existing.isUpset === true || existing.isUpset === 'TRUE') === !!p.isUpset;
     if (isGameLockedServer(g, now) && !isUnchanged) {
       return { ok: false, error: `${g.awayTeam} @ ${g.homeTeam} has already locked (within 5 minutes of kickoff, started, or final) -- that pick can no longer be changed.` };
     }
     if (p.isUpset && String(g.favorite).trim() !== '' && p.pickedTeam === g.favorite) {
       return { ok: false, error: 'Your Upset Special pick must be the underdog, not the favorite.' };
+    }
+  }
+  // the save replaces every row, so a pick on a game that already locked can't be dropped either
+  for (const ep of existingPicksForPlayer) {
+    const g = phaseGames.find(pg => pg.gameId === ep.gameId);
+    const epUpset = ep.isUpset === true || ep.isUpset === 'TRUE';
+    if (g && isGameLockedServer(g, now) && !picks.some(p => p.gameId === ep.gameId && !!p.isUpset === epUpset && p.pickedTeam === ep.pickedTeam)) {
+      return { ok: false, error: `${g.awayTeam} @ ${g.homeTeam} has already locked -- that pick can no longer be changed.` };
     }
   }
 
@@ -6794,6 +6857,24 @@ function apiSubmitBowlPicks(payload) {
 function apiSubmitBowlChampion(payload) {
   const playerId = payload.playerId;
   const teamPicked = payload.teamPicked;
+  // The champion is picked from the 4 semifinal teams and locks with the semifinals
+  // (5 minutes before the FIRST semifinal kicks off) -- otherwise it could be changed
+  // after the semis, or even after the title game.
+  const semis = sheetToObjects(SHEET_NAMES.BOWL_GAMES).filter(g => g.phase === 'semi');
+  if (!semis.length || semis.some(g => g.locked !== true && g.locked !== 'TRUE')) {
+    return { ok: false, error: 'The Champion pick opens once the Semifinals are posted.' };
+  }
+  const teams = [];
+  semis.forEach(g => { teams.push(String(g.awayTeam), String(g.homeTeam)); });
+  if (teams.indexOf(String(teamPicked)) < 0) return { ok: false, error: 'Pick one of the four semifinal teams.' };
+  const now = new Date();
+  if (semis.some(g => isGameLockedServer(g, now))) {
+    const mine = sheetToObjects(SHEET_NAMES.BOWL_CHAMPION).find(c => c.playerId === playerId);
+    if (!(mine && String(mine.teamPicked) === String(teamPicked))) {
+      return { ok: false, error: 'Champion picks locked when the Semifinals kicked off.' };
+    }
+    return { ok: true };
+  }
   // locked so a double-tap can't leave two champion rows (duplicates were double-counted)
   const lock = LockService.getScriptLock();
   try { lock.waitLock(15000); } catch (e) {
@@ -6814,25 +6895,17 @@ function apiAdminFetchBowlResults(payload) {
   requireAdmin(payload);
   const phase = payload.phase;
   const games = sheetToObjects(SHEET_NAMES.BOWL_GAMES).filter(g => g.phase === phase);
-  const events = payload.startDate && payload.endDate
-    ? fetchEspnScoreboardRange(payload.startDate, payload.endDate)
-    : fetchEspnScoreboard();
+  const events = bowlEspnEvents_(games, payload);
   const updates = [];
   const changes = [];
   games.forEach(g => {
-    let ev = g.espnEventId ? events.find(e => String(e.id) === String(g.espnEventId)) : null;
-    if (!ev) {
-      const match = matchEspnEvent(events, g.awayTeam, g.homeTeam);
-      if (match) ev = events.find(e => e.id === match.eventId);
-    }
-    if (!ev) { updates.push({ gameId: g.gameId, found: false }); return; }
-    const comp = ev.competitions[0];
-    const competitors = comp.competitors || [];
-    const home = competitors.find(c => c.homeAway === 'home');
-    const away = competitors.find(c => c.homeAway === 'away');
+    const m = bowlMatchEvent_(events, g);
+    if (!m) { updates.push({ gameId: g.gameId, found: false }); return; }
+    const comp = m.comp, home = m.home, away = m.away;
     const isFinal = comp.status && comp.status.type && comp.status.type.completed;
     if (isFinal && home && away) {
-      const sides = alignEspnScores_(g, espnTeamName_(home), espnTeamName_(away), home.score, away.score);
+      // bowl team names may be typed short ("Ohio State"), so sides come from the fuzzy match
+      const sides = m.swapped ? { home: away.score, away: home.score, swapped: true } : { home: home.score, away: away.score, swapped: false };
       const homeT = sides.swapped ? away.team : home.team, awayT = sides.swapped ? home.team : away.team;
       changes.push({ match: r => r.gameId === g.gameId, updates: {
         finalHomeScore: Number(sides.home), finalAwayScore: Number(sides.away), isFinal: true,
@@ -6841,8 +6914,9 @@ function apiAdminFetchBowlResults(payload) {
       updates.push({ gameId: g.gameId, found: true, final: true, homeScore: sides.home, awayScore: sides.away });
     } else {
       if (home && away && (!g.homeLogo || !g.awayLogo)) {
+        const hT = m.swapped ? away.team : home.team, aT = m.swapped ? home.team : away.team;
         changes.push({ match: r => r.gameId === g.gameId, updates: {
-          homeLogo: g.homeLogo || extractTeamLogo(home.team), awayLogo: g.awayLogo || extractTeamLogo(away.team)
+          homeLogo: g.homeLogo || extractTeamLogo(hT), awayLogo: g.awayLogo || extractTeamLogo(aT)
         } });
       }
       updates.push({ gameId: g.gameId, found: true, final: false });

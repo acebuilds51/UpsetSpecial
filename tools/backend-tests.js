@@ -41,7 +41,7 @@ function makeSheet(name) {
       if (r < 2 && n >= lastRow()) throw new Error('cannot delete all rows');
       data.splice(r - 1, n); counters.deleteRows++;
     },
-    setFrozenRows: () => {}, clear: () => { data.length = 0; }, setColumnWidth: () => {}
+    setFrozenRows: () => {}, clear: () => { data.length = 0; }, clearContents: () => { data.length = 0; }, setColumnWidth: () => {}
   };
   return sheet;
 }
@@ -624,6 +624,94 @@ test('admin result override after the week wrapped up re-writes that week UpsetH
   eq(uh.length, 1, 'replaced, not duplicated'); eq(uh[0].hit, false); eq(Number(uh[0].upsetPts), 0);
 });
 
+test('Bowl Bonanza end to end: variable round 1, reversed ESPN listing, straight + upset rows, locks, champion, winners', () => {
+  const env = loadBackend(); seedLeague(env);
+  const ko = new Date(Date.now() + 10 * DAY).toISOString();
+  const bowlRows = () => rowsOf(env, 'BowlGames');
+  // round 1 has no fixed size (3 games here); quarter must be exactly 4
+  ok(env.call('adminSetBowlGames', { adminId: 'p1', phase: 'quarter', games: [{ awayTeam: 'A', homeTeam: 'B' }] }).ok === false, 'quarter needs 4');
+  ok(env.call('adminSetBowlGames', { adminId: 'p1', phase: 'round1', games: [
+    { awayTeam: 'Alabama', homeTeam: 'Michigan', espnEventId: 'B1', kickoff: ko, homeLogo: 'mlogo' },
+    { awayTeam: 'Oregon', homeTeam: 'Texas', kickoff: ko },
+    { awayTeam: 'Navy', homeTeam: 'Tulane' }
+  ] }).ok);
+  let bg = bowlRows();
+  eq(bg.length, 3); eq(bg[0].espnEventId, 'B1'); eq(bg[0].homeLogo, 'mlogo');
+  // ESPN lists the Oregon game the other way round, with longer names
+  espnEvents = [
+    mkEvent('B1', 'Alabama', 'Michigan', { date: ko, odds: 'MIC -3.5' }),
+    mkEvent('B2', 'Texas Longhorns', 'Oregon Ducks', { date: ko, odds: 'ORE -7' }),
+    mkEvent('B3', 'Navy', 'Tulane', { date: ko, odds: 'TUL -2.5' })
+  ];
+  ok(env.call('adminFetchBowlEspnLines', { adminId: 'p1', phase: 'round1' }).ok);
+  bg = bowlRows();
+  const [gA, gB, gC] = bg;
+  eq(gA.favorite, 'Michigan'); eq(Number(gA.spread), 3.5);
+  eq(gB.favorite, 'Oregon', 'favorite mapped onto our name for a reversed listing'); eq(gB.espnEventId, 'B2');
+  eq(gC.favorite, 'Tulane'); ok(gC.kickoff, 'kickoff filled from ESPN');
+  // picks before posting are refused; posting locks the matchups in
+  ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p2', picks: [] }).ok === false);
+  ok(env.call('adminPostBowlPhase', { adminId: 'p1', phase: 'round1' }).ok);
+  ok(env.call('adminSetBowlGames', { adminId: 'p1', phase: 'round1', games: [{ awayTeam: 'X', homeTeam: 'Y' }] }).ok === false, 'posted phase cannot be replaced');
+  const straight = (a, b, c) => [{ gameId: gA.gameId, pickedTeam: a }, { gameId: gB.gameId, pickedTeam: b }, { gameId: gC.gameId, pickedTeam: c }];
+  const up = (g, team) => ({ gameId: g.gameId, pickedTeam: team, isUpset: true });
+  ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p2', picks: straight('Michigan', 'Oregon').slice(0, 2).concat([up(gA, 'Alabama'), up(gB, 'Texas')]) }).ok === false, 'missing a game');
+  ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p2', picks: straight('Michigan', 'Oregon', 'Tulane').concat([up(gA, 'Alabama')]) }).ok === false, 'needs 2 upsets');
+  ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p2', picks: straight('Michigan', 'Oregon', 'Tulane').concat([up(gA, 'Alabama'), up(gA, 'Alabama')]) }).ok === false, 'upsets on different games');
+  ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p2', picks: straight('Michigan', 'Oregon', 'Tulane').concat([up(gA, 'Michigan'), up(gB, 'Texas')]) }).ok === false, 'upset must be the underdog');
+  const p2picks = straight('Michigan', 'Oregon', 'Tulane').concat([up(gA, 'Alabama'), up(gB, 'Texas')]);
+  ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p2', picks: p2picks }).ok);
+  ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p2', picks: p2picks }).ok, 're-save');
+  eq(rowsOf(env, 'BowlPicks').filter(p => p.playerId === 'p2').length, 5, 'no duplicate rows after a re-save');
+  ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p3', picks: straight('Alabama', 'Texas', 'Navy').concat([up(gB, 'Texas'), up(gC, 'Navy')]) }).ok);
+  // getState compact sends bowl picks packed
+  const st = env.call('getState', { compact: 1 });
+  eq((st.bowlPicks || []).length, 0); eq(st.bowlPicksCompact.r.length, 10);
+  const r0 = st.bowlPicksCompact.r.find(r => st.bowlPicksCompact.p[r[1]] === 'p2' && (r[4] & 1));
+  ok(r0 && st.bowlPicksCompact.ph[r0[0]] === 'round1', 'upset flag + phase round-trip');
+  // game A kicks off: its picks (straight AND upset row) are frozen, the others still change
+  const bsheet = env.ss.getSheetByName('BowlGames'); const bh = bsheet._data[0];
+  bsheet._data[1][bh.indexOf('kickoff')] = new Date(Date.now() - DAY).toISOString();
+  env.ctx._sheetDataCache = {};
+  ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p2', picks: straight('Alabama', 'Oregon', 'Tulane').concat([up(gA, 'Alabama'), up(gB, 'Texas')]) }).ok === false, 'locked straight pick');
+  ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p2', picks: straight('Michigan', 'Oregon', 'Tulane').concat([up(gC, 'Navy'), up(gB, 'Texas')]) }).ok === false, 'locked upset cannot be moved off');
+  ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p2', picks: straight('Michigan', 'Oregon', 'Navy').concat([up(gA, 'Alabama'), up(gB, 'Texas')]) }).ok, 'open game still changes');
+  ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p2', picks: p2picks }).ok);
+  // finals: Alabama upsets Michigan; Oregon (ESPN home) beats Texas; Tulane wins
+  espnEvents = [
+    mkEvent('B1', 'Alabama', 'Michigan', { date: ko, final: true, awayScore: 24, homeScore: 20 }),
+    mkEvent('B2', 'Texas Longhorns', 'Oregon Ducks', { date: ko, final: true, awayScore: 10, homeScore: 30 }),
+    mkEvent('B3', 'Navy', 'Tulane', { date: ko, final: true, awayScore: 7, homeScore: 21 })
+  ];
+  ok(env.call('adminFetchBowlResults', { adminId: 'p1', phase: 'round1' }).ok);
+  bg = bowlRows();
+  eq(Number(bg[1].finalAwayScore), 30, 'Oregon is OUR away team'); eq(Number(bg[1].finalHomeScore), 10);
+  // champion: opens only once the semis are posted, semifinal teams only, locks at the first semi
+  ok(env.call('submitBowlChampion', { playerId: 'p2', teamPicked: 'Oregon' }).ok === false, 'semis not posted');
+  const sko = new Date(Date.now() + 20 * DAY).toISOString();
+  ok(env.call('adminSetBowlGames', { adminId: 'p1', phase: 'semi', games: [{ awayTeam: 'Oregon', homeTeam: 'Tulane', kickoff: sko }, { awayTeam: 'Alabama', homeTeam: 'Navy', kickoff: sko }] }).ok);
+  bowlRows().filter(g => g.phase === 'semi').forEach(g => ok(env.call('adminOverrideBowlLine', { adminId: 'p1', gameId: g.gameId, favorite: g.homeTeam, spread: 3 }).ok));
+  ok(env.call('adminPostBowlPhase', { adminId: 'p1', phase: 'semi' }).ok);
+  ok(env.call('submitBowlChampion', { playerId: 'p2', teamPicked: 'Texas' }).ok === false, 'not a semifinalist');
+  ok(env.call('submitBowlChampion', { playerId: 'p2', teamPicked: 'Oregon' }).ok);
+  ok(env.call('submitBowlChampion', { playerId: 'p2', teamPicked: 'Oregon' }).ok);
+  eq(rowsOf(env, 'BowlChampion').filter(c => c.playerId === 'p2').length, 1);
+  ok(env.call('submitBowlChampion', { playerId: 'p3', teamPicked: 'Navy' }).ok);
+  const bs = env.ss.getSheetByName('BowlGames');
+  bs._data.slice(1).forEach(row => { if (row[bh.indexOf('phase')] === 'semi') row[bh.indexOf('kickoff')] = new Date(Date.now() - 60000).toISOString(); });
+  env.ctx._sheetDataCache = {};
+  ok(env.call('submitBowlChampion', { playerId: 'p2', teamPicked: 'Tulane' }).ok === false, 'champion locked at the first semi');
+  ok(env.call('submitBowlChampion', { playerId: 'p2', teamPicked: 'Oregon' }).ok, 'unchanged re-send is fine');
+  // standings + Trophy Room winners use the same scoring: p2 = 2 straight + 3.5 upset + 5 champion
+  env.ctx.setSeasonConfig('bowlChampionWinner', 'Oregon');
+  env.ctx._sheetDataCache = {};
+  const stand = env.ctx.computeBowlStandings();
+  eq(stand[0].playerId, 'p2'); eq(stand[0].points, 10.5); eq(stand[0].round1Correct, 2);
+  eq(stand.find(s => s.playerId === 'p3').points, 1);
+  const rec = env.call('adminRecordBowlWinners', { adminId: 'p1', year: 2026 });
+  ok(rec.ok); eq(rec.winners[0].teamName, 'TEAM2'); eq(rec.winners[0].points, 10.5); eq(rec.winners.length, 2, 'players with no points are not winners');
+});
+
 test('season finale: champions + payouts from the full pot, ties pool and split their places, Bowl Bonanza teaser', () => {
   const env = loadBackend(); const { kickoff } = seedLeague(env);
   env.call('submitPicks', picksPayload('p2', { espnEventId: 'E100', awayTeam: 'Dog U', homeTeam: 'Fav U', pickedTeam: 'Dog U' })); // +14
@@ -1111,7 +1199,7 @@ test('picks cache: repeat app loads skip the sheet; submissions and ledger entri
     return ctx.unpackPicks(d);
   };
   eq(unpack(env.call('getState', { compact: 1 })).length, 0);
-  ok(env.cache.get('picksBundle_v1_n'), 'picks bundle cached');
+  ok(env.cache.get('picksBundle_v2_n'), 'picks bundle cached');
   env.call('submitPicks', picksPayload('p2', { gameId: 'g1', pickedTeam: 'Away1' }));
   eq(unpack(env.call('getState', { compact: 1 })).filter(p => p.playerId === 'p2').length, 11, 'new picks visible on the next load');
   env.call('adminLedgerEntry', { adminId: 'p1', playerId: 'p2', type: 'payout', amount: 100 });
@@ -1451,11 +1539,11 @@ test('keepWarm keeps the picks cache as long as the state cache when watched; th
   const putAll = env.cache.putAll;
   env.cache.putAll = (o, ttl) => { Object.keys(o).forEach(k => { ttls[k.replace(/_(\d+|n)$/, '')] = ttl; }); return putAll(o, ttl); };
   env.ctx.keepWarm();
-  eq(ttls.picksBundle_v1, 600, 'unwatched: unchanged 10 min');
+  eq(ttls.picksBundle_v2, 600, 'unwatched: unchanged 10 min');
   env.ctx.installSheetChangeTrigger();
   env.ctx.invalidateStateCache();
   env.ctx.keepWarm();
-  eq(ttls.picksBundle_v1, 4200, 'watched: outlives the hourly safety net');
+  eq(ttls.picksBundle_v2, 4200, 'watched: outlives the hourly safety net');
   // a raw script write that bypassed the helpers shows up after the hourly check
   const pk = env.ss.getSheetByName('Picks'); const h = pk._data[0];
   pk.appendRow(h.map(c => ({ week: 1, playerId: 'p3', gameId: 'g2', pickedTeam: 'Home2', isUpset: false })[c] ?? ''));
@@ -1967,7 +2055,7 @@ test('keepWarm hourly check: unchanged data keeps the caches and the Worker copi
   eq(staleSignals().length - n, 0, 'no stale signal when nothing changed');
   eq(gens(), g, 'no generation bump');
   ok(Number(env.cache.get('appState_v3_builtAt')) > Date.now() - 60000, 'build time renewed (next check in an hour)');
-  ok(env.cache.get('appState_v3_n') && env.cache.get('picksBundle_v1_n'), 'both caches still there');
+  ok(env.cache.get('appState_v3_n') && env.cache.get('picksBundle_v2_n'), 'both caches still there');
   const reads = countSheetReads(env); env.ctx._sheetDataCache = {};
   env.ctx.keepWarm();
   eq(reads.Picks, undefined, 'next run is a plain cache hit again');
