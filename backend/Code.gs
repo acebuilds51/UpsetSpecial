@@ -1,4 +1,4 @@
-// v35-finale-recap-dec06  (Code.gs -- must equal CODE_VERSION below; a test checks it)
+// v36-bowl-remove-dec06  (Code.gs -- must equal CODE_VERSION below; a test checks it)
 /**
  * UPSET SPECIAL LEAGUE — Backend v2 (Google Apps Script)
  * --------------------------------------------------------
@@ -90,7 +90,7 @@ const POINT_VALUES = { round1: 1, quarter: 3, semi: 4, champion: 5 };
 // verify from a live response (added tonight to debug a deployment propagation
 // issue). Every API response includes this as `_version` -- if it's ever
 // missing or stale on a live response, the deployment isn't running current code.
-var CODE_VERSION = 'v35-finale-recap-dec06';
+var CODE_VERSION = 'v36-bowl-remove-dec06';
 
 // Actions that never change anything in the cached state (players, season, rotation,
 // games, bowl games/champion/ledger). Every OTHER action busts the state cache on
@@ -225,6 +225,7 @@ function handle(e) {
       // bowl bonanza
       case 'adminSetBowlGames': result = apiAdminSetBowlGames(payload); break;
       case 'adminClearBowlPhase': result = apiAdminClearBowlPhase(payload); break;
+      case 'adminRemoveBowlGame': result = apiAdminRemoveBowlGame(payload); break;
       case 'adminFetchBowlEspnLines': result = apiAdminFetchBowlEspnLines(payload); break;
       case 'adminPostBowlPhase': result = apiAdminPostBowlPhase(payload); break;
       case 'adminOverrideBowlLine': result = apiAdminOverrideBowlLine(payload); break;
@@ -6666,6 +6667,17 @@ function apiAdminSetBowlGames(payload) {
     homeLogo: g.homeLogo || '', awayLogo: g.awayLogo || ''
   })));
   setSeasonConfig('bowlCurrentPhase', phase);
+  return { ok: true };
+}
+
+// Drops one matchup from a phase that is NOT posted yet (no picks can exist for it) -- e.g. a
+// regular-season game or a CFP quarterfinal that came in with ESPN's bowl-season pull.
+function apiAdminRemoveBowlGame(payload) {
+  requireAdmin(payload);
+  const g = sheetToObjects(SHEET_NAMES.BOWL_GAMES).find(r => r.gameId === payload.gameId);
+  if (!g) return { ok: false, error: 'That game is no longer in the list.' };
+  if (g.locked === true || g.locked === 'TRUE') return { ok: false, error: 'This round is already posted -- its games can no longer be removed.' };
+  deleteRowsByMatch(SHEET_NAMES.BOWL_GAMES, r => r.gameId === payload.gameId);
   return { ok: true };
 }
 

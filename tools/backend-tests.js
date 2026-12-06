@@ -635,6 +635,11 @@ test('Bowl Bonanza end to end: every round against the line, variable size, reve
     { awayTeam: 'Oregon', homeTeam: 'Texas', kickoff: ko },
     { awayTeam: 'Navy', homeTeam: 'Tulane' }
   ] }).ok);
+  // a stray game (regular-season / later CFP round) can be removed before posting
+  ok(env.call('adminSetBowlGames', { adminId: 'p1', phase: 'round1', games: [{ awayTeam: 'Alabama', homeTeam: 'Michigan', espnEventId: 'B1', kickoff: ko, homeLogo: 'mlogo' }, { awayTeam: 'Oregon', homeTeam: 'Texas', kickoff: ko }, { awayTeam: 'TBD', homeTeam: 'Utah' }, { awayTeam: 'Navy', homeTeam: 'Tulane' }] }).ok);
+  const tbd = bowlRows().find(g => g.awayTeam === 'TBD');
+  ok(env.call('adminRemoveBowlGame', { adminId: 'p1', gameId: tbd.gameId }).ok);
+  ok(env.call('adminRemoveBowlGame', { adminId: 'p2', gameId: bowlRows()[0].gameId }).ok === false, 'admins only');
   let bg = bowlRows();
   eq(bg.length, 3); eq(bg[0].espnEventId, 'B1'); eq(bg[0].homeLogo, 'mlogo');
   // ESPN lists the Oregon game the other way round, with longer names
@@ -653,6 +658,7 @@ test('Bowl Bonanza end to end: every round against the line, variable size, reve
   ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p2', picks: [] }).ok === false);
   ok(env.call('adminPostBowlPhase', { adminId: 'p1', phase: 'round1' }).ok);
   ok(env.call('adminSetBowlGames', { adminId: 'p1', phase: 'round1', games: [{ awayTeam: 'X', homeTeam: 'Y' }] }).ok === false, 'posted phase cannot be replaced');
+  ok(env.call('adminRemoveBowlGame', { adminId: 'p1', gameId: gC.gameId }).ok === false, 'posted games cannot be removed');
   const straight = (a, b, c) => [{ gameId: gA.gameId, pickedTeam: a }, { gameId: gB.gameId, pickedTeam: b }, { gameId: gC.gameId, pickedTeam: c }];
   const up = (g, team) => ({ gameId: g.gameId, pickedTeam: team, isUpset: true });
   ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p2', picks: straight('Michigan', 'Oregon').slice(0, 2).concat([up(gA, 'Alabama'), up(gB, 'Texas')]) }).ok === false, 'missing a game');

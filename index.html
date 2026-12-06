@@ -499,7 +499,7 @@ table.simple td{ padding:10px 6px; border-bottom:1px solid var(--hairline-soft);
 // owner can see at a glance whether a phone is running the latest version.
 // v14.0 (2026-09-29): Cloudflare front door, safe pick-save retries, picker screen keeps
 // selections, update banner on resume, This Week fits on phones.
-const VERSION = 'v15.12';
+const VERSION = 'v15.13';
 
 const CONFIG = {
   // Cloudflare front door (worker/, docs/cloudflare-front-door-plan.md): passes every request to
@@ -8850,8 +8850,9 @@ function renderAdminBowlPhaseSetup(el, phase) {
       fetchBtn.innerHTML = '<span class="spinner" style="border-top-color:#fff;"></span>';
       try {
         const data = await api('adminFetchBowlEspnLines', { adminId: State.player.id, phase });
-        const matched = data.updated.filter(u => u.matched).length;
-        showToast(`Matched ${matched}/${data.updated.length} games`, 'success');
+        const total = data.updated.length, withLine = data.updated.filter(u => u.matched && u.favorite).length;
+        // ESPN posts bowl lines over several days after the matchups are announced
+        showToast(withLine === total ? `Lines for all ${total} games` : `Lines for ${withLine} of ${total} games — ESPN hasn't posted the rest yet. Fetch again later or enter them by hand.`, withLine === total ? 'success' : 'info');
         await refreshState(); renderAdminBowl(document.getElementById('content'));
       } catch (e) { fetchBtn.innerHTML = 'Fetch Lines from ESPN'; }
     };
@@ -8988,6 +8989,7 @@ function renderAdminBowlGamesList(games, posted, phase) {
           <strong style="font-size:13px;">${escapeHtml(g.awayTeam)} @ ${escapeHtml(g.homeTeam)}</strong>
           <span class="line-badge">${g.source === 'espn' ? 'ESPN' : (g.source === 'manual' ? 'Manual' : 'No line')}</span>
         </div>
+        ${!posted && g.kickoff ? `<div class="helptext" style="margin:-4px 0 8px;">${escapeHtml(new Date(g.kickoff).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}${/^tbd$/i.test(String(g.awayTeam).trim()) || /^tbd$/i.test(String(g.homeTeam).trim()) ? ' &middot; <span style="color:var(--loss); font-weight:700;">TBD team &mdash; a later CFP round, remove it from this round</span>' : ''}</div>` : ''}
         ${!posted ? `
           <div class="row2">
             <select data-bowlgameid="${g.gameId}" style="padding:8px; border-radius:7px; border:1.5px solid var(--hairline); background:var(--surface-2); color:var(--text);">
@@ -8999,6 +9001,7 @@ function renderAdminBowlGamesList(games, posted, phase) {
           </div>
           <div class="field" style="margin-top:8px; margin-bottom:0;"><label>Kickoff</label><input type="datetime-local" data-bowlkickoff="${g.gameId}" value="${kickoffLocal}"></div>
           <button class="btn btn-ghost btn-sm bowl-manual-line-save" data-gameid="${g.gameId}" style="margin-top:8px;">Save</button>
+          <button class="btn btn-ghost btn-sm bowl-remove-game" data-gameid="${g.gameId}" style="margin-top:8px; margin-left:6px;">✕ Remove</button>
         ` : `<p class="helptext">${g.favorite ? escapeHtml(g.favorite) + ' favored by ' + fmtSpread(g.spread) : 'No line set'} ${g.kickoff ? '&middot; ' + new Date(g.kickoff).toLocaleString() : ''}</p>`}
         ${posted ? `
           <div class="divider" style="margin:10px 0;"></div>
@@ -9021,6 +9024,17 @@ function renderAdminBowlGamesList(games, posted, phase) {
       await api('adminOverrideBowlLine', { adminId: State.player.id, gameId, favorite: favSelect.value, spread: spreadInput.value, kickoff: kickoffInput.value ? new Date(kickoffInput.value).toISOString() : '' });
       showToast('Line updated', 'success');
       await refreshState(); renderAdminBowl(document.getElementById('content'));
+    };
+  });
+  wrap.querySelectorAll('.bowl-remove-game').forEach(btn => {
+    btn.onclick = async () => {
+      const g = games.find(x => x.gameId === btn.dataset.gameid);
+      if (!g || !confirm(`Remove ${g.awayTeam} @ ${g.homeTeam} from this round?`)) return;
+      try {
+        await api('adminRemoveBowlGame', { adminId: State.player.id, gameId: g.gameId });
+        showToast('Game removed', 'success');
+        await refreshState(); renderAdminBowl(document.getElementById('content'));
+      } catch (e) {}
     };
   });
   wrap.querySelectorAll('.bowl-manual-result-save').forEach(btn => {
