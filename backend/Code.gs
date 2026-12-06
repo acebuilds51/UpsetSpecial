@@ -8316,7 +8316,8 @@ function seasonFinaleData_() {
   var players = sheetToObjects(SHEET_NAMES.PLAYERS).filter(function(p) { return isTrue_(p.active); });
   var activeIds = {};
   players.forEach(function(p) { activeIds[p.id] = true; });
-  var standings = computeRegularStandings().filter(function(s) { return activeIds[s.playerId]; });
+  var allStandings = computeRegularStandings();
+  var standings = allStandings.filter(function(s) { return activeIds[s.playerId]; });
   var pot = (Number(cfg.entryFee) || 0) * players.length;
   var pcts = [Number(cfg.seasonPayout1stPct) || 0, Number(cfg.seasonPayout2ndPct) || 0, Number(cfg.seasonPayout3rdPct) || 0];
   var prizes = pcts.map(function(p) { return Math.round(pot * p) / 100; });
@@ -8348,12 +8349,49 @@ function seasonFinaleData_() {
     });
   } catch (e) {}
   perfect.sort(function(a, b) { return a.week - b.week; });
+
+  // Weekly winners (Week 1 on; Week 0 is practice): the week's high score, scored like the
+  // standings' weeklyBreakdown, across EVERY player who played that week (someone who later
+  // went inactive still won their week). Ties split the weekly prize.
+  var weeklyPrize = Number(cfg.weeklyPrize) || 0;
+  var weekSet = {};
+  allStandings.forEach(function(s) { Object.keys(s.weeklyBreakdown || {}).forEach(function(w) { if (Number(w) > 0) weekSet[w] = true; }); });
+  var weekly = Object.keys(weekSet).map(Number).sort(function(a, b) { return a - b; }).map(function(w) {
+    var best = -Infinity, who = [];
+    allStandings.forEach(function(s) {
+      var v = (s.weeklyBreakdown || {})[w];
+      if (v === undefined) return;
+      if (v > best) { best = v; who = [s]; } else if (v === best) who.push(s);
+    });
+    return { week: w, points: best, teams: who.map(function(s) { return s.teamName || s.name; }),
+      ids: who.map(function(s) { return s.playerId; }), share: who.length ? Math.round(weeklyPrize / who.length * 100) / 100 : 0 };
+  });
+  // everyone's expected total: weekly prizes + season prize
+  var pay = {};
+  var payRow = function(id, team) { return pay[id] = pay[id] || { team: team, weeks: [], weeklyTotal: 0, seasonPrize: 0, seasonPlace: '' }; };
+  weekly.forEach(function(w) {
+    w.ids.forEach(function(id, i) { var r = payRow(id, w.teams[i]); r.weeks.push(w.week); r.weeklyTotal = Math.round((r.weeklyTotal + w.share) * 100) / 100; });
+  });
+  rows.forEach(function(r, i) {
+    if (!r.payout) return;
+    var pr = payRow(standings[i].playerId, r.team); pr.seasonPrize = r.payout; pr.seasonPlace = (r.tied ? 'T' : '') + r.place;
+  });
+  var payouts = Object.keys(pay).map(function(id) { var r = pay[id]; r.total = Math.round((r.weeklyTotal + r.seasonPrize) * 100) / 100; return r; })
+    .sort(function(a, b) { return b.total - a.total || String(a.team).localeCompare(String(b.team)); });
+
   return {
+    weeklyPrize: weeklyPrize, weekly: weekly, payouts: payouts,
     year: year, pot: pot, pcts: pcts, prizes: prizes, rows: rows,
     winners: rows.filter(function(r) { return r.payout > 0; }),
     upsetKing: most('upsetWins'), straightChamp: most('correct'), perfect: perfect,
     bowlEntryFee: Number(cfg.bowlEntryFee) || 0
   };
+}
+
+function placeOrdinal_(place) {
+  var m = String(place).match(/^(T?)(\d+)$/); if (!m) return String(place);
+  var n = Number(m[2]), suf = (n % 100 >= 11 && n % 100 <= 13) ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' }[n % 10] || 'th');
+  return m[1] + n + suf;
 }
 
 function fmtMoney_(n) {
@@ -8388,6 +8426,23 @@ function buildSeasonFinaleHtml_(d) {
   out += row('💯 <strong>Perfect weeks:</strong> ' + (d.perfect.length
     ? d.perfect.map(function(p) { return '<strong>' + escapeHtmlGas_(p.team) + '</strong> (Week ' + p.week + ')'; }).join(', ')
     : 'none this season'));
+
+  if (d.weekly && d.weekly.length) {
+    out += label('💰 Weekly Winners (' + fmtMoney_(d.weeklyPrize) + ' each week, split on ties)');
+    d.weekly.forEach(function(w) {
+      out += row('Week ' + w.week + ': ' + names(w.teams) + ' &mdash; ' + w.points + ' pts &mdash; ' + fmtMoney_(w.share) + (w.teams.length > 1 ? ' each (' + w.teams.length + '-way tie)' : ''));
+    });
+  }
+  if (d.payouts && d.payouts.length) {
+    out += label('💵 Payout Summary');
+    out += '<p style="margin:0 0 10px;font-size:12px;color:#6e7892;">What each winner should expect in total: weekly prizes plus any season prize. Questions? Reply to this email.</p>';
+    d.payouts.forEach(function(p) {
+      var parts = [];
+      if (p.weeks.length) parts.push('Week' + (p.weeks.length > 1 ? 's ' : ' ') + p.weeks.join(', ') + ': ' + fmtMoney_(p.weeklyTotal));
+      if (p.seasonPrize) parts.push(placeOrdinal_(p.seasonPlace) + ' place: ' + fmtMoney_(p.seasonPrize));
+      out += row('<strong>' + escapeHtmlGas_(p.team) + '</strong> &mdash; ' + parts.join(' + ') + ' = <strong>' + fmtMoney_(p.total) + '</strong>');
+    });
+  }
 
   out += label('🏈 Bowl Bonanza is next');
   out += '<div style="border-left:4px solid #FF6B35;background:#fff6f0;border-radius:0 8px 8px 0;padding:14px 16px;margin:12px 0;"><p style="margin:0;font-size:14px;color:#3a1a00;line-height:1.6;">' +

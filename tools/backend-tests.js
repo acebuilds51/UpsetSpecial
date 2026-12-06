@@ -642,6 +642,10 @@ test('season finale: champions + payouts from the full pot, ties pool and split 
   ok(Math.abs(paid - d.prizes.reduce((a, b) => a + b, 0)) < 0.05, 'exactly the three prizes are paid out: ' + paid);
   const html = env.ctx.buildSeasonFinaleHtml_(d);
   ok(/Season Champions/.test(html) && /TEAM2/.test(html) && /Bowl Bonanza/.test(html) && html.includes('$25 to get in'), html.slice(0, 400));
+  eq(d.weekly.length, 1); eq(d.weekly[0].week, 1); eq(d.weekly[0].teams, ['TEAM2']); eq(d.weekly[0].share, 100);
+  const t2 = d.payouts.find(p => p.team === 'TEAM2');
+  eq(t2.weeks, [1]); eq(t2.total, 100 + d.rows[0].payout, 'weekly prize + season prize');
+  ok(/Weekly Winners/.test(html) && /Payout Summary/.test(html) && /1st place/.test(html));
   eq(env.ctx.fmtMoney_(2044), '$2,044'); eq(env.ctx.fmtMoney_(476.5), '$476.50');
 });
 
