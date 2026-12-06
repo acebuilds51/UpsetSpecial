@@ -499,7 +499,7 @@ table.simple td{ padding:10px 6px; border-bottom:1px solid var(--hairline-soft);
 // owner can see at a glance whether a phone is running the latest version.
 // v14.0 (2026-09-29): Cloudflare front door, safe pick-save retries, picker screen keeps
 // selections, update banner on resume, This Week fits on phones.
-const VERSION = 'v15.7';
+const VERSION = 'v15.8';
 
 const CONFIG = {
   // Cloudflare front door (worker/, docs/cloudflare-front-door-plan.md): passes every request to
@@ -8011,6 +8011,10 @@ async function renderMailPanel() {
         Post results first, then generate. Review and edit before sending.
       </p>
       <div class="field"><label>Week</label><input type="number" id="mail-ai-week" value="${wk}" min="0" max="20"></div>
+      <label style="display:flex; gap:8px; align-items:flex-start; margin:-4px 0 12px; font-size:13px; line-height:1.5; cursor:pointer;">
+        <input type="checkbox" id="mail-ai-finale" style="margin-top:3px;">
+        <span>🏁 <strong>Final week of the regular season</strong> &mdash; adds the season champions, payouts, final top 10, season awards and a Bowl Bonanza announcement (all straight from the data, not the AI).</span>
+      </label>
       <button class="btn btn-primary btn-block" id="mail-ai-gen">🤖 Generate Week Recap</button>
       <button class="btn btn-ghost btn-block" id="mail-ai-load" style="margin-top:6px;">↩︎ Load Last Draft</button>
       <div id="mail-status"></div>
@@ -8036,7 +8040,8 @@ async function renderMailPanel() {
       btn.innerHTML = '<span class="spinner" style="border-top-color:#1A1206;"></span>';
       mailStatus('Reading the week and writing the recap, with an automated accuracy check. This can take up to 2 minutes. If the connection drops, the draft is still saved — tap Load Last Draft in a minute.');
       try {
-        const d = await api('adminGenerateResultsEmail', { adminId: State.player.id, week });
+        const seasonFinale = !!(document.getElementById('mail-ai-finale') || {}).checked;
+        const d = await api('adminGenerateResultsEmail', { adminId: State.player.id, week, seasonFinale });
         showAiDraft(d, false);
       } catch (e) {
         mailStatus(e.message + ' — if the server finished anyway, Load Last Draft will have it in a minute or two.', 'error');
@@ -8064,7 +8069,7 @@ function showAiDraft(d, fromSaved) {
   document.getElementById('mail-ai-draft').innerHTML = `
     ${verifyBanner}
     <div class="field" style="margin-top:14px;"><label>Subject Line</label>
-      <input type="text" id="mail-ai-subject" value="Upset Special — Week ${d.week} Results">
+      <input type="text" id="mail-ai-subject" value="Upset Special — Week ${d.week} Results${d.seasonFinale ? ' & Season Champions' : ''}">
     </div>
     <div class="field"><label>Headline</label><input type="text" id="mail-ai-title" value="${escapeHtml(d.title)}"></div>
     <div class="field"><label>Subtitle</label><input type="text" id="mail-ai-subtitle" value="${escapeHtml(d.subtitle)}"></div>

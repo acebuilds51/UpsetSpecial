@@ -624,6 +624,27 @@ test('admin result override after the week wrapped up re-writes that week UpsetH
   eq(uh.length, 1, 'replaced, not duplicated'); eq(uh[0].hit, false); eq(Number(uh[0].upsetPts), 0);
 });
 
+test('season finale: champions + payouts from the full pot, ties pool and split their places, Bowl Bonanza teaser', () => {
+  const env = loadBackend(); const { kickoff } = seedLeague(env);
+  env.call('submitPicks', picksPayload('p2', { espnEventId: 'E100', awayTeam: 'Dog U', homeTeam: 'Fav U', pickedTeam: 'Dog U' })); // +14
+  env.call('submitPicks', picksPayload('p3', { gameId: 'g1', pickedTeam: 'Away1' }));
+  finishWeek(env, kickoff, 2); // underdogs cover: p3's straight Away picks score
+  env.ctx._sheetDataCache = {};
+  const d = env.ctx.seasonFinaleData_();
+  const act = rowsOf(env, 'Players').filter(p => p.active === true || p.active === 'TRUE').length;
+  eq(d.pot, 100 * act, 'entry fee x active players');
+  eq(d.rows[0].team, 'TEAM2'); eq(d.rows[0].payout, Math.round(d.pot * 36.5) / 100);
+  const byPts = {}; d.rows.forEach(r => (byPts[r.points] = byPts[r.points] || []).push(r));
+  Object.values(byPts).filter(g => g.length > 1).forEach(g => {
+    ok(g.every(r => r.tied && r.place === g[0].place && r.payout === g[0].payout), 'a tie shares the place and the prize');
+  });
+  const paid = d.rows.reduce((s, r) => s + r.payout, 0);
+  ok(Math.abs(paid - d.prizes.reduce((a, b) => a + b, 0)) < 0.05, 'exactly the three prizes are paid out: ' + paid);
+  const html = env.ctx.buildSeasonFinaleHtml_(d);
+  ok(/Season Champions/.test(html) && /TEAM2/.test(html) && /Bowl Bonanza/.test(html) && html.includes('$25 to get in'), html.slice(0, 400));
+  eq(env.ctx.fmtMoney_(2044), '$2,044'); eq(env.ctx.fmtMoney_(476.5), '$476.50');
+});
+
 test('results email shout-outs: Upset of the Week (biggest hit) and Faded the crowd (covered against 80%+)', () => {
   const env = loadBackend(); const { kickoff } = seedLeague(env);
   const pl = env.ss.getSheetByName('Players'), hdr = pl._data[0];

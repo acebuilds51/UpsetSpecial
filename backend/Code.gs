@@ -1,4 +1,4 @@
-// v30-score-sides-dec06  (Code.gs -- must equal CODE_VERSION below; a test checks it)
+// v31-season-finale-dec06  (Code.gs -- must equal CODE_VERSION below; a test checks it)
 /**
  * UPSET SPECIAL LEAGUE — Backend v2 (Google Apps Script)
  * --------------------------------------------------------
@@ -90,7 +90,7 @@ const POINT_VALUES = { round1: 1, quarter: 3, semi: 4, champion: 5 };
 // verify from a live response (added tonight to debug a deployment propagation
 // issue). Every API response includes this as `_version` -- if it's ever
 // missing or stale on a live response, the deployment isn't running current code.
-var CODE_VERSION = 'v30-score-sides-dec06';
+var CODE_VERSION = 'v31-season-finale-dec06';
 
 // Actions that never change anything in the cached state (players, season, rotation,
 // games, bowl games/champion/ledger). Every OTHER action busts the state cache on
@@ -7726,6 +7726,10 @@ function apiAdminGenerateResultsEmail(payload) {
   if (recap.performances.length === 0) {
     return { ok: false, error: 'No completed picks found for Week ' + week + '. Post results first.' };
   }
+  // The last week of the regular season: the email also announces the season winners and
+  // payouts (deterministic block below) and teases Bowl Bonanza.
+  var seasonFinale = !!payload.seasonFinale;
+  var finale = seasonFinale ? seasonFinaleData_() : null;
 
   var top = recap.performances.slice(0, 12).map(function(p) {
     return '- ' + p.team + ': ' + p.correct + '/' + p.total + ' straight, ' +
@@ -7754,7 +7758,10 @@ function apiAdminGenerateResultsEmail(payload) {
     })() + '\n' +
     'PERFECT WEEKS (' + recap.gameLines.length + '/' + recap.gameLines.length + '): ' + (recap.perfectWeeks.length
       ? recap.perfectWeeks.map(function(p) { return p.team; }).join(', ')
-      : 'none') + '\n';
+      : 'none') + '\n' +
+    (seasonFinale ? '\nSEASON STATUS: Week ' + recap.week + ' was the FINAL week of the ' + recap.year + ' regular season. ' +
+      'The official final standings, season prize winners and season awards are printed below the recap from the data. ' +
+      'Bowl Bonanza (the bowl-season pick\'em) opens as soon as the bowl matchups are set.\n' : '');
 
   var system =
     'You write the weekly results recap email for the Upset Special fantasy college football league. ' +
@@ -7792,7 +7799,12 @@ function apiAdminGenerateResultsEmail(payload) {
     '<hr style="border:none;border-top:1px solid #ebe5d8;margin:22px 0;">\n\n' +
     'STRUCTURE: open with the headline story of the week, then a Winners section, then an Upset Special ' +
     'section, then a Notable Performances or Bad Beats section, then a short forward-looking close. ' +
-    '350-500 words. Bold team names with <strong>.';
+    '350-500 words. Bold team names with <strong>.' +
+    (seasonFinale ? '\n\nSEASON FINALE: this was the last week of the regular season. Make the close a send-off for the season: ' +
+      'say the season is over, point readers to the Final Standings and season champions listed below the recap, and announce ' +
+      'that Bowl Bonanza is coming as soon as the bowl matchups are set. Do NOT name the season champions, season places, ' +
+      'season point totals or prize money anywhere in your text -- you do not have that data, and the official block below has it. ' +
+      'Every point total you write must still be a WEEK total from PLAYER PERFORMANCE.' : '');
 
   var bodyHtml = '', lastErrors = [], verified = false;
   var maxAttempts = 3, attemptIssues = [];
@@ -7841,20 +7853,22 @@ function apiAdminGenerateResultsEmail(payload) {
   // Never let a cut-off tag swallow the box score appended below it
   bodyHtml = bodyHtml.replace(/<[^>]*$/, '');
 
-  var headline = 'Week ' + recap.week + ' Results';
+  var headline = seasonFinale ? 'Week ' + recap.week + ' Results & ' + recap.year + ' Season Champions' : 'Week ' + recap.week + ' Results';
   var sub = recap.upsetHitters.length
     ? recap.upsetHitters.length + ' upset special' + (recap.upsetHitters.length === 1 ? '' : 's') + ' cashed.'
     : 'Nobody hit their upset. Brutal week.';
+  if (seasonFinale && finale.winners.length) sub = 'The regular season is final. Congrats, ' + finale.winners.map(function(r) { return r.team; }).join(', ') + '! Bowl Bonanza is next.';
 
   // Deterministic, never-AI-generated box score -- this is the guaranteed-accurate
   // reference appended below the narrative, since the AI's prose is never the
   // source of truth for a real-money league, however well the automated check
   // above performs.
-  var boxScoreHtml = buildShoutoutsHtml_(week) + buildOfficialBoxScoreHtml_(recap);
+  var boxScoreHtml = (seasonFinale ? buildSeasonFinaleHtml_(finale) : '') + buildShoutoutsHtml_(week) + buildOfficialBoxScoreHtml_(recap);
 
   var draft = {
     ok: true,
     week: recap.week,
+    seasonFinale: seasonFinale,
     title: headline,
     subtitle: sub,
     bodyHtml: bodyHtml + boxScoreHtml,
@@ -8290,6 +8304,97 @@ function buildShoutoutsHtml_(week) {
 
 function escapeHtmlGas_(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+// ---- Season finale (the last regular-season week's recap) ----
+// Final standings (active players, scored exactly like the app's Standings via
+// computeRegularStandings), the season payouts (1st/2nd/3rd % of the full pot = entry fee x
+// active players, the same pot the Money view shows; tied places pool their prizes and split
+// evenly), and season awards. Data only -- the AI never writes these numbers.
+function seasonFinaleData_() {
+  var cfg = getSeasonConfig();
+  var players = sheetToObjects(SHEET_NAMES.PLAYERS).filter(function(p) { return isTrue_(p.active); });
+  var activeIds = {};
+  players.forEach(function(p) { activeIds[p.id] = true; });
+  var standings = computeRegularStandings().filter(function(s) { return activeIds[s.playerId]; });
+  var pot = (Number(cfg.entryFee) || 0) * players.length;
+  var pcts = [Number(cfg.seasonPayout1stPct) || 0, Number(cfg.seasonPayout2ndPct) || 0, Number(cfg.seasonPayout3rdPct) || 0];
+  var prizes = pcts.map(function(p) { return Math.round(pot * p) / 100; });
+
+  // places with ties: everyone on the same points shares the place, and the prizes of the
+  // positions the group covers (only positions 1-3 pay) are pooled and split evenly
+  var rows = [], pos = 0;
+  while (pos < standings.length) {
+    var pts = standings[pos].points, end = pos;
+    while (end < standings.length && standings[end].points === pts) end++;
+    var pool = 0;
+    for (var k = pos; k < end && k < prizes.length; k++) pool += prizes[k];
+    var share = pool ? Math.round(pool / (end - pos) * 100) / 100 : 0;
+    for (var j = pos; j < end; j++) {
+      rows.push({ place: pos + 1, tied: end - pos > 1, team: standings[j].teamName || standings[j].name, points: standings[j].points,
+        correct: standings[j].correct, upsetWins: standings[j].upsetWins, payout: share });
+    }
+    pos = end;
+  }
+  var most = function(field) {
+    var max = Math.max.apply(null, rows.map(function(r) { return r[field]; }).concat([0]));
+    return { value: max, teams: max > 0 ? rows.filter(function(r) { return r[field] === max; }).map(function(r) { return r.team; }) : [] };
+  };
+  var year = Number(cfg.year) || new Date().getFullYear();
+  var perfect = [];
+  try {
+    sheetToObjects(SHEET_NAMES.PERFECT_WEEKS).forEach(function(r) {
+      if (Number(r.year) === year && Number(r.week) > 0) perfect.push({ team: r.teamName, week: Number(r.week) });
+    });
+  } catch (e) {}
+  perfect.sort(function(a, b) { return a.week - b.week; });
+  return {
+    year: year, pot: pot, pcts: pcts, prizes: prizes, rows: rows,
+    winners: rows.filter(function(r) { return r.payout > 0; }),
+    upsetKing: most('upsetWins'), straightChamp: most('correct'), perfect: perfect,
+    bowlEntryFee: Number(cfg.bowlEntryFee) || 0
+  };
+}
+
+function fmtMoney_(n) {
+  n = Math.round(Number(n) * 100) / 100;
+  return '$' + (n % 1 ? n.toFixed(2) : String(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+function buildSeasonFinaleHtml_(d) {
+  var label = function(t) { return '<div style="font-size:11px;font-weight:800;letter-spacing:0.12em;text-transform:uppercase;color:#8c6a2a;margin:22px 0 10px;">' + t + '</div>'; };
+  var row = function(html) { return '<div style="padding:6px 0;border-bottom:1px solid #ebe5d8;font-size:13px;color:#3a2a00;">' + html + '</div>'; };
+  var placeTxt = function(r) { return (r.tied ? 'T' : '') + r.place; };
+  var medal = function(place) { return place === 1 ? '🥇' : place === 2 ? '🥈' : place === 3 ? '🥉' : ''; };
+  var names = function(list) { return list.map(function(t) { return '<strong>' + escapeHtmlGas_(t) + '</strong>'; }).join(', '); };
+
+  var out = '<hr style="border:none;border-top:1px solid #ebe5d8;margin:22px 0;">' + label('🏆 ' + d.year + ' Season Champions');
+  out += '<p style="margin:0 0 10px;font-size:12px;color:#6e7892;">Final regular-season standings, generated directly from the results data. Season prizes: ' +
+    d.pcts.map(function(p, i) { return ['1st', '2nd', '3rd'][i] + ' ' + p + '%'; }).join(' &middot; ') + ' of the ' + fmtMoney_(d.pot) + ' pot.</p>';
+  out += '<div style="border-left:4px solid #F2B632;background:#fffbf2;border-radius:0 8px 8px 0;padding:12px 16px;margin:12px 0 18px;">' +
+    d.winners.map(function(r) {
+      return '<div style="padding:4px 0;font-size:15px;color:#3a2a00;">' + medal(r.place) + ' <strong>' + placeTxt(r) + '. ' + escapeHtmlGas_(r.team) + '</strong> &mdash; ' +
+        r.points + ' pts &mdash; <strong>' + fmtMoney_(r.payout) + '</strong>' + (r.tied ? ' (tie, prizes split)' : '') + '</div>';
+    }).join('') + '</div>';
+
+  out += label('Final Top 10');
+  d.rows.filter(function(r) { return r.place <= 10; }).forEach(function(r) {
+    out += row(placeTxt(r) + '. <strong>' + escapeHtmlGas_(r.team) + '</strong> &mdash; ' + r.points + ' pts (' + r.correct + ' straight, ' + r.upsetWins + ' Upset Special hit' + (r.upsetWins === 1 ? '' : 's') + ')');
+  });
+
+  out += label('Season Awards');
+  if (d.upsetKing.teams.length) out += row('🚨 <strong>Upset King:</strong> ' + names(d.upsetKing.teams) + ' &mdash; ' + d.upsetKing.value + ' Upset Special hits');
+  if (d.straightChamp.teams.length) out += row('🎯 <strong>Straight-Pick Champ:</strong> ' + names(d.straightChamp.teams) + ' &mdash; ' + d.straightChamp.value + ' correct against the spread');
+  out += row('💯 <strong>Perfect weeks:</strong> ' + (d.perfect.length
+    ? d.perfect.map(function(p) { return '<strong>' + escapeHtmlGas_(p.team) + '</strong> (Week ' + p.week + ')'; }).join(', ')
+    : 'none this season'));
+
+  out += label('🏈 Bowl Bonanza is next');
+  out += '<div style="border-left:4px solid #FF6B35;background:#fff6f0;border-radius:0 8px 8px 0;padding:14px 16px;margin:12px 0;"><p style="margin:0;font-size:14px;color:#3a1a00;line-height:1.6;">' +
+    'The regular season is in the books, but we are not done. <strong>Bowl Bonanza</strong> opens as soon as the bowl matchups are set' +
+    (d.bowlEntryFee ? ' &mdash; ' + fmtMoney_(d.bowlEntryFee) + ' to get in' : '') +
+    '. Watch for the announcement and get your picks in the app.</p></div>';
+  return out;
 }
 
 // =================================================================
