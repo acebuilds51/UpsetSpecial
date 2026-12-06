@@ -1,4 +1,4 @@
-// v32-bowl-ready-dec06  (Code.gs -- must equal CODE_VERSION below; a test checks it)
+// v33-bowl-ats-dec06  (Code.gs -- must equal CODE_VERSION below; a test checks it)
 /**
  * UPSET SPECIAL LEAGUE — Backend v2 (Google Apps Script)
  * --------------------------------------------------------
@@ -90,7 +90,7 @@ const POINT_VALUES = { round1: 1, quarter: 3, semi: 4, champion: 5 };
 // verify from a live response (added tonight to debug a deployment propagation
 // issue). Every API response includes this as `_version` -- if it's ever
 // missing or stale on a live response, the deployment isn't running current code.
-var CODE_VERSION = 'v32-bowl-ready-dec06';
+var CODE_VERSION = 'v33-bowl-ats-dec06';
 
 // Actions that never change anything in the cached state (players, season, rotation,
 // games, bowl games/champion/ledger). Every OTHER action busts the state cache on
@@ -7026,6 +7026,10 @@ function computeBowlStandings() {
     const spread = Number(g.spread) || 0;
     const pointValue = POINT_VALUES[g.phase] || 1;
     const gamePicks = picks.filter(p => p.gameId === g.gameId);
+    // Round 1 straight picks are against the line, like the regular season (rules: "Pick a
+    // winner against the line for every bowl game"); quarters/semis are straight up.
+    // Upset Specials always need the underdog to win outright.
+    const coverTeam = computeCoveringTeam_(g);
 
     gamePicks.forEach(p => {
       if (!standings[p.playerId]) return;
@@ -7035,7 +7039,7 @@ function computeBowlStandings() {
           standings[p.playerId].points += spread;
           standings[p.playerId].upsetWins += 1;
         }
-      } else if (p.pickedTeam === winner) {
+      } else if (p.pickedTeam === (g.phase === 'round1' ? coverTeam : winner)) {
         standings[p.playerId].points += pointValue;
         if (g.phase === 'round1') standings[p.playerId].round1Correct += 1;
         if (g.phase === 'quarter') standings[p.playerId].quarterCorrect += 1;
@@ -7055,7 +7059,7 @@ function computeBowlStandings() {
   }
 
   const list = Object.values(standings);
-  // tiebreaker: most correct of the 41 round1 games
+  // tiebreaker: most correct round-1 picks (against the line)
   list.sort((a, b) => b.points - a.points || b.round1Correct - a.round1Correct);
   return list;
 }

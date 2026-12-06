@@ -499,7 +499,7 @@ table.simple td{ padding:10px 6px; border-bottom:1px solid var(--hairline-soft);
 // owner can see at a glance whether a phone is running the latest version.
 // v14.0 (2026-09-29): Cloudflare front door, safe pick-save retries, picker screen keeps
 // selections, update banner on resume, This Week fits on phones.
-const VERSION = 'v15.9';
+const VERSION = 'v15.10';
 
 const CONFIG = {
   // Cloudflare front door (worker/, docs/cloudflare-front-door-plan.md): passes every request to
@@ -7091,9 +7091,11 @@ function renderBowlGamesList(games, phase, expectedUpsets) {
 
     let resultStrip = '';
     if (result.isFinal) {
+      // round 1 straight picks are against the line; quarters/semis straight up
+      const straightWinner = phase === 'round1' ? computeCoveringTeam(g) : result.winner;
       resultStrip = `<div class="result-strip"><span class="mono" style="color:var(--text-soft);">${escapeHtml(g.awayTeam)} ${result.awayScore} – ${result.homeScore} ${escapeHtml(g.homeTeam)}</span>
-        ${draft.pickedTeam ? `<span class="result-pill ${draft.isUpset ? (result.winner === dog ? 'upset-win' : 'loss') : (result.winner === draft.pickedTeam ? 'win' : 'loss')}">
-          ${draft.isUpset ? (result.winner === dog ? 'Upset hit +' + fmtSpread(g.spread) : 'Upset miss') : (result.winner === draft.pickedTeam ? 'Correct' : 'Incorrect')}
+        ${draft.pickedTeam ? `<span class="result-pill ${draft.isUpset ? (result.winner === dog ? 'upset-win' : 'loss') : (straightWinner === draft.pickedTeam ? 'win' : 'loss')}">
+          ${draft.isUpset ? (result.winner === dog ? 'Upset hit +' + fmtSpread(g.spread) : 'Upset miss') : (straightWinner === draft.pickedTeam ? 'Correct' : 'Incorrect')}
         </span>` : ''}</div>`;
     }
 
@@ -7258,7 +7260,8 @@ function computeBowlStandingsLocally() {
       const isUpset = p.isUpset === true || p.isUpset === 'TRUE';
       if (isUpset) {
         if (result.winner === dog) { standings[p.playerId].points += spread; standings[p.playerId].upsetWins += 1; }
-      } else if (result.winner === p.pickedTeam) {
+      } else if ((g.phase === 'round1' ? computeCoveringTeam(g) : result.winner) === p.pickedTeam) {
+        // round 1 is against the line (same as the server's computeBowlStandings)
         standings[p.playerId].points += pointValue;
         if (g.phase === 'round1') standings[p.playerId].round1Correct += 1;
       }
