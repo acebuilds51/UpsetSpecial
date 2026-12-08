@@ -683,6 +683,13 @@ test('Bowl Bonanza end to end: every round against the line, variable size, reve
   ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p2', picks: straight('Michigan', 'Oregon', 'Tulane').concat([up(gC, 'Navy'), up(gB, 'Texas')]) }).ok === false, 'locked upset cannot be moved off');
   ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p2', picks: straight('Michigan', 'Oregon', 'Navy').concat([up(gA, 'Alabama'), up(gB, 'Texas')]) }).ok, 'open game still changes');
   ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p2', picks: p2picks }).ok);
+  // late entry (game A already locked): skip it, pick every open game, 2 upsets on open games
+  const late = [{ gameId: gB.gameId, pickedTeam: 'Texas' }, { gameId: gC.gameId, pickedTeam: 'Navy' }, up(gB, 'Texas'), up(gC, 'Navy')];
+  ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p1', picks: [{ gameId: gA.gameId, pickedTeam: 'Alabama' }].concat(late) }).ok === false, 'no new pick on a locked game');
+  ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p1', picks: late.filter(p => p.gameId !== gC.gameId || p.isUpset) }).ok === false, 'open games still required');
+  ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p1', picks: late }).ok, 'late entry accepted');
+  ok(env.call('submitBowlPicks', { phase: 'round1', playerId: 'p1', picks: late }).ok, 'late entry re-save');
+  eq(rowsOf(env, 'BowlPicks').filter(p => p.playerId === 'p1').length, 4);
   // finals: Alabama upsets Michigan; Oregon (ESPN home) beats Texas; Tulane (-2.5) wins by 2, so Navy covers
   espnEvents = [
     mkEvent('B1', 'Alabama', 'Michigan', { date: ko, final: true, awayScore: 24, homeScore: 20 }),
@@ -723,7 +730,7 @@ test('Bowl Bonanza end to end: every round against the line, variable size, reve
   eq(stand[0].playerId, 'p2'); eq(stand[0].points, 13.5); eq(stand[0].semiCorrect, 1); eq(stand[0].round1Correct, 1);
   eq(stand.find(s => s.playerId === 'p3').points, 6); eq(stand.find(s => s.playerId === 'p3').round1Correct, 2);
   const rec = env.call('adminRecordBowlWinners', { adminId: 'p1', year: 2026 });
-  ok(rec.ok); eq(rec.winners[0].teamName, 'TEAM2'); eq(rec.winners[0].points, 13.5); eq(rec.winners.length, 2, 'players with no points are not winners');
+  ok(rec.ok); eq(rec.winners[0].teamName, 'TEAM2'); eq(rec.winners[0].points, 13.5); eq(rec.winners.length, 3); eq(stand.find(s => s.playerId === 'p1').points, 1, 'late entry: Navy covers, both upsets miss');
 });
 
 test('season finale recap: a "Looking Ahead" section from the AI is removed, the rest is kept', () => {

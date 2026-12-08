@@ -499,7 +499,7 @@ table.simple td{ padding:10px 6px; border-bottom:1px solid var(--hairline-soft);
 // owner can see at a glance whether a phone is running the latest version.
 // v14.0 (2026-09-29): Cloudflare front door, safe pick-save retries, picker screen keeps
 // selections, update banner on resume, This Week fits on phones.
-const VERSION = 'v15.13';
+const VERSION = 'v15.14';
 
 const CONFIG = {
   // Cloudflare front door (worker/, docs/cloudflare-front-door-plan.md): passes every request to
@@ -7183,8 +7183,13 @@ async function submitBowlPicksForPhase(phase, games, expectedUpsets) {
     .map(g => ({ gameId: g.gameId, pickedTeam: underdogOf(g), isUpset: true }));
   const picks = straight.concat(upsets);
 
-  if (straight.length !== games.length) { showToast(`Pick all ${games.length} games before submitting`, 'error'); return; }
-  if (upsets.length !== expectedUpsets) { showToast(`This phase requires exactly ${expectedUpsets} Upset Special pick(s)`, 'error'); return; }
+  // Late entries: games that locked before you picked them are skipped (same rule as the server)
+  const openGames = games.filter(g => !isGamePickLocked(g));
+  const missing = openGames.filter(g => !(_bowlDraftPicks[g.gameId] && _bowlDraftPicks[g.gameId].pickedTeam));
+  if (missing.length) { showToast(`Pick all ${openGames.length} games that haven't kicked off (${missing.length} left)`, 'error'); return; }
+  const lockedUpsets = upsets.filter(u => isGamePickLocked(games.find(g => g.gameId === u.gameId))).length;
+  const neededUpsets = Math.min(expectedUpsets, openGames.length + lockedUpsets);
+  if (upsets.length !== neededUpsets) { showToast(`This phase requires exactly ${neededUpsets} Upset Special pick(s)`, 'error'); return; }
 
   const btn = document.getElementById('submit-bowl-picks-btn');
   btn.innerHTML = '<span class="spinner" style="border-top-color:#1A1206;"></span>';

@@ -1,4 +1,4 @@
-// v36-bowl-remove-dec06  (Code.gs -- must equal CODE_VERSION below; a test checks it)
+// v37-bowl-late-entry-dec07  (Code.gs -- must equal CODE_VERSION below; a test checks it)
 /**
  * UPSET SPECIAL LEAGUE — Backend v2 (Google Apps Script)
  * --------------------------------------------------------
@@ -90,7 +90,7 @@ const POINT_VALUES = { round1: 1, quarter: 3, semi: 4, champion: 5 };
 // verify from a live response (added tonight to debug a deployment propagation
 // issue). Every API response includes this as `_version` -- if it's ever
 // missing or stale on a live response, the deployment isn't running current code.
-var CODE_VERSION = 'v36-bowl-remove-dec06';
+var CODE_VERSION = 'v37-bowl-late-entry-dec07';
 
 // Actions that never change anything in the cached state (players, season, rotation,
 // games, bowl games/champion/ledger). Every OTHER action busts the state cache on
@@ -6811,23 +6811,33 @@ function apiSubmitBowlPicks(payload) {
   if (phaseGames.length === 0 || phaseGames.some(g => g.locked !== true && g.locked !== 'TRUE')) {
     return { ok: false, error: 'This phase is not posted yet.' };
   }
-  // One straight pick for EVERY game in the phase (the count is the phase's own -- round 1
+  // One straight pick for every game that hasn't locked (the count is the phase's own -- round 1
   // varies by year), plus the round-1 Upset Specials as extra rows (an upset game has both a
-  // straight pick and an upset row).
+  // straight pick and an upset row). Late entries are allowed: a game that locked before the
+  // player ever picked it is simply skipped (0 points); picks already saved on locked games
+  // must be re-sent unchanged (checked below).
+  const now = new Date();
+  const existingPicksForPlayer = sheetToObjects(SHEET_NAMES.BOWL_PICKS).filter(ep => ep.phase === phase && ep.playerId === playerId);
+  const isUpsetRow = ep => ep.isUpset === true || ep.isUpset === 'TRUE';
+  const lockedNow = g => isGameLockedServer(g, now);
+  const required = phaseGames.filter(g => !lockedNow(g) || existingPicksForPlayer.some(ep => ep.gameId === g.gameId && !isUpsetRow(ep)));
   const expectedUpsets = { round1: 2, quarter: 0, semi: 0 };
   const straightPicks = picks.filter(p => !p.isUpset);
   const straightIds = {};
   straightPicks.forEach(p => { straightIds[p.gameId] = true; });
-  if (straightPicks.length !== phaseGames.length || phaseGames.some(g => !straightIds[g.gameId])) {
-    return { ok: false, error: `You must submit a pick for all ${phaseGames.length} games.` };
+  if (Object.keys(straightIds).length !== straightPicks.length || required.some(g => !straightIds[g.gameId])) {
+    return { ok: false, error: `You must submit a pick for all ${required.length} games that haven't kicked off.` };
   }
+  // A late entry needs 2 Upset Specials only while 2 can still be placed (open games plus
+  // upsets already saved on locked games).
+  const upsetRoom = phaseGames.filter(g => !lockedNow(g)).length +
+    existingPicksForPlayer.filter(ep => isUpsetRow(ep) && phaseGames.some(g => g.gameId === ep.gameId && lockedNow(g))).length;
+  const neededUpsets = Math.min(expectedUpsets[phase] || 0, upsetRoom);
   const upsetPicks = picks.filter(p => p.isUpset);
-  if (upsetPicks.length !== (expectedUpsets[phase] || 0) ||
+  if (upsetPicks.length !== neededUpsets ||
       upsetPicks.some((p, i) => upsetPicks.findIndex(q => q.gameId === p.gameId) !== i)) {
-    return { ok: false, error: `This phase requires exactly ${expectedUpsets[phase] || 0} Upset Special picks, on different games.` };
+    return { ok: false, error: `This phase requires exactly ${neededUpsets} Upset Special picks, on different games.` };
   }
-  const now = new Date();
-  const existingPicksForPlayer = sheetToObjects(SHEET_NAMES.BOWL_PICKS).filter(ep => ep.phase === phase && ep.playerId === playerId);
   for (const p of picks) {
     const g = phaseGames.find(pg => pg.gameId === p.gameId);
     if (!g) return { ok: false, error: 'One of your picks is for a game that is not in this round.' };
