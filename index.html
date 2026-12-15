@@ -499,7 +499,7 @@ table.simple td{ padding:10px 6px; border-bottom:1px solid var(--hairline-soft);
 // owner can see at a glance whether a phone is running the latest version.
 // v14.0 (2026-09-29): Cloudflare front door, safe pick-save retries, picker screen keeps
 // selections, update banner on resume, This Week fits on phones.
-const VERSION = 'v15.15';
+const VERSION = 'v15.16';
 
 const CONFIG = {
   // Cloudflare front door (worker/, docs/cloudflare-front-door-plan.md): passes every request to
@@ -7246,7 +7246,9 @@ function renderBowlChampionTab(el) {
 
 /* ---- Bowl standings ---- */
 function computeBowlStandingsLocally() {
-  const players = State.players.filter(p => p.active);
+  // everyone who entered counts, including friends who joined just for the bowls (never approved)
+  const entered = bowlEntrantIdsLocal_();
+  const players = State.players.filter(p => p.active || entered[p.id]);
   const finalGames = State.bowlGames.filter(isGameFinal);
   const champPicks = State.bowlChampion || [];
   const actualChampion = State.season.bowlChampionWinner || '';
@@ -7835,6 +7837,8 @@ let _mailTab = 'templates';
 let _mailTemplates = null;
 let _mailFolderUrl = '';
 let _mailQuota = null;
+let _mailScheduled = [];      // scheduled template sends (Send later)
+let _mailScheduledDone = [];  // the last ones that ran, with their counts
 let _aiResultsDraft = null;
 
 function mailStatus(msg, kind) {
@@ -7855,6 +7859,8 @@ async function renderMailPanel() {
       _mailTemplates = d.templates || [];
       _mailFolderUrl = d.folderUrl || '';
       _mailQuota = d.quota;
+      _mailScheduled = d.scheduled || [];
+      _mailScheduledDone = d.scheduledDone || [];
     } catch (e) {
       if (!el.isConnected) return;
       el.innerHTML = `<div class="empty-state"><p style="color:var(--loss);">${escapeHtml(e.message)}</p></div>`;
@@ -7888,11 +7894,20 @@ async function renderMailPanel() {
           <select id="mail-tpl-audience">
             <option value="all">All active players (${(State.players || []).filter(p => p.active).length})</option>
             <option value="notInstalled">Haven't installed the app yet (${(State.players || []).filter(p => p.active && !p.installedAt).length})</option>
+            <option value="bowlNotEntered">Haven't entered Bowl Bonanza (${(State.players || []).filter(p => p.active && !bowlEntrantIdsLocal_()[p.id]).length})</option>
           </select>
         </div>
         <button class="btn btn-ghost btn-block" id="mail-tpl-preview" style="margin-bottom:6px;">👁 Preview</button>
         <button class="btn btn-ghost btn-block" id="mail-tpl-test" style="margin-bottom:6px;">✉️ Send Test to Me</button>
         <button class="btn btn-primary btn-block" id="mail-tpl-send">📤 Send</button>
+        <div class="section-label" style="margin-top:18px;">⏰ Send later</div>
+        <div class="card" style="padding:12px 14px;">
+          <p class="helptext" style="margin-bottom:8px; line-height:1.5;">Sends the template above, with this subject and Send To, at the time you pick (within about 5 minutes). Who gets it is decided at send time, so anyone who entered in the meantime is skipped. It never goes over the daily quota: if it would, it emails as many as it can, and the push still reaches everyone.</p>
+          <div class="field"><label>Send at (your time)</label><input type="datetime-local" id="mail-tpl-when"></div>
+          <div class="field"><label>Also push this message <span style="font-weight:400;text-transform:none;letter-spacing:0;">(optional, same players)</span></label><input type="text" id="mail-tpl-push" maxlength="180" placeholder="e.g. Bowl picks lock at 5:25 PM ET -- tap to make yours"></div>
+          <button class="btn btn-ghost btn-block" id="mail-tpl-schedule">⏰ Schedule</button>
+        </div>
+        <div id="mail-scheduled"></div>
       `}
       <div id="mail-status"></div>
       <div id="mail-preview"></div>
@@ -7910,6 +7925,28 @@ async function renderMailPanel() {
       } catch (e) { mailStatus(e.message, 'error'); }
     };
 
+    renderScheduledEmails_();
+    document.getElementById('mail-tpl-schedule').onclick = async (ev) => {
+      const templateId = document.getElementById('mail-tpl-select').value;
+      const subject = document.getElementById('mail-tpl-subject').value.trim();
+      const audience = document.getElementById('mail-tpl-audience').value;
+      const when = document.getElementById('mail-tpl-when').value;
+      const pushText = document.getElementById('mail-tpl-push').value.trim();
+      if (!subject) { mailStatus('Enter a subject line first.', 'error'); return; }
+      if (!when) { mailStatus('Pick a send time.', 'error'); return; }
+      const sendAt = new Date(when);
+      const tpl = (_mailTemplates.find(t => t.id === templateId) || {}).name || 'template';
+      if (!confirm(`Schedule "${subject}" (${tpl}) to ${mailAudienceLabel_(audience)} on ${sendAt.toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}?`)) return;
+      const btn = ev.currentTarget, label = btn.innerHTML;
+      btn.innerHTML = '<span class="spinner"></span>';
+      try {
+        const d = await api('adminScheduleTemplateEmail', { adminId: State.player.id, templateId, subject, audience, sendAt: sendAt.toISOString(), pushText });
+        _mailScheduled = d.scheduled || []; _mailScheduledDone = d.scheduledDone || [];
+        renderScheduledEmails_();
+        mailStatus('Scheduled ✓', 'success');
+      } catch (e) { mailStatus(e.message, 'error'); }
+      btn.innerHTML = label;
+    };
     document.getElementById('mail-tpl-test').onclick = (ev) => sendTemplate(ev, true);
     document.getElementById('mail-tpl-send').onclick = (ev) => sendTemplate(ev, false);
 
@@ -7918,7 +7955,7 @@ async function renderMailPanel() {
       const subject = document.getElementById('mail-tpl-subject').value.trim();
       const audience = document.getElementById('mail-tpl-audience').value;
       if (!subject) { mailStatus('Enter a subject line first.', 'error'); return; }
-      const audienceLabel = audience === 'notInstalled' ? "players who haven't installed the app yet" : 'ALL active players';
+      const audienceLabel = mailAudienceLabel_(audience);
       if (!testOnly && !confirm(`Send "${subject}" to ${audienceLabel}. This cannot be undone. Continue?`)) return;
       const btn = ev.currentTarget, label = btn.innerHTML;
       btn.innerHTML = '<span class="spinner" style="border-top-color:#1A1206;"></span>';
@@ -8086,6 +8123,44 @@ async function renderMailPanel() {
       btn.innerHTML = label;
     };
   }
+}
+
+function mailAudienceLabel_(audience) {
+  return audience === 'notInstalled' ? "players who haven't installed the app yet"
+    : audience === 'bowlNotEntered' ? "players who haven't entered Bowl Bonanza" : 'ALL active players';
+}
+
+// Players with at least one Bowl Bonanza pick (same as bowlEntrantIds_ on the server)
+function bowlEntrantIdsLocal_() {
+  const ids = {};
+  (State.bowlPicks || []).forEach(p => { if (p.playerId) ids[p.playerId] = true; });
+  return ids;
+}
+
+// The Send later queue (with Cancel) and the last scheduled sends that ran.
+function renderScheduledEmails_() {
+  const wrap = document.getElementById('mail-scheduled');
+  if (!wrap) return;
+  const fmt = iso => new Date(iso).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  wrap.innerHTML = (_mailScheduled.length ? `<div class="section-label" style="margin-top:14px;">Scheduled</div>` + _mailScheduled.map(s => `
+      <div class="card" style="padding:10px 14px;">
+        <div class="flex-between"><strong style="font-size:13px;">${escapeHtml(fmt(s.sendAt))}</strong>
+          <button class="btn btn-ghost btn-sm" data-schedid="${escapeHtml(s.id)}" style="padding:2px 10px;">Cancel</button></div>
+        <div class="helptext">${escapeHtml(s.subject)} &middot; ${escapeHtml(s.name)} &middot; ${escapeHtml(mailAudienceLabel_(s.audience))}${s.pushText ? ' &middot; + push' : ''}</div>
+      </div>`).join('') : '') +
+    (_mailScheduledDone.length ? `<div class="section-label" style="margin-top:14px;">Recently sent on schedule</div>` + _mailScheduledDone.map(r => `
+      <div class="helptext" style="padding:4px 0; line-height:1.5;">${escapeHtml(fmt(r.ranAt))} &middot; ${escapeHtml(r.subject)} &mdash; ${r.error ? '<span style="color:var(--loss);">failed: ' + escapeHtml(r.error) + '</span>'
+        : `${r.sent} emailed${r.skippedForQuota ? ', <span style="color:var(--loss);">' + r.skippedForQuota + ' skipped (daily quota)</span>' : ''}${r.pushed != null ? ', ' + r.pushed + ' pushes' : ''}`}</div>`).join('') : '');
+  wrap.querySelectorAll('[data-schedid]').forEach(btn => {
+    btn.onclick = async () => {
+      if (!confirm('Cancel this scheduled email?')) return;
+      try {
+        const d = await api('adminCancelScheduledEmail', { adminId: State.player.id, id: btn.dataset.schedid });
+        _mailScheduled = d.scheduled || []; _mailScheduledDone = d.scheduledDone || [];
+        renderScheduledEmails_();
+      } catch (e) { mailStatus(e.message, 'error'); }
+    };
+  });
 }
 
 // Shows a generated (or saved) AI recap draft with its edit + send controls.

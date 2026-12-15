@@ -733,6 +733,40 @@ test('Bowl Bonanza end to end: every round against the line, variable size, reve
   ok(rec.ok); eq(rec.winners[0].teamName, 'TEAM2'); eq(rec.winners[0].points, 13.5); eq(rec.winners.length, 3); eq(stand.find(s => s.playerId === 'p1').points, 1, 'late entry: Navy covers, both upsets miss');
 });
 
+test('scheduled template email: waits for its time, goes only to players who have not entered the bowls, never over quota, pushes too, sends once', () => {
+  const env = loadBackend(); seedLeague(env); enablePush(env);
+  const pl = env.ss.getSheetByName('Players'); const h = pl._data[0];
+  pl._data.slice(1).forEach(row => { row[h.indexOf('email')] = row[h.indexOf('id')] + '@x.com'; });
+  // a friend who joined just for the bowls: never approved, still counts in the bowl standings
+  pl.appendRow(h.map(k => ({ id: 'pf', name: 'Friend', teamName: 'FRIEND', pin: '3333', isAdmin: false, active: false, email: 'pf@x.com' })[k] ?? ''));
+  env.ctx._sheetDataCache = {}; env.ctx.invalidateStateCache();
+  env.ctx.DriveApp = { getFileById: () => ({ getName: () => 'bowl_reminder.html', getBlob: () => ({ getDataAsString: () => '<p>get your picks in</p>' }) }) };
+  const bp = env.ss.getSheetByName('BowlPicks'); const bh = bp._data[0];
+  bp.appendRow(bh.map(k => ({ phase: 'round1', playerId: 'p2', gameId: 'bgX', pickedTeam: 'A', isUpset: false })[k] ?? ''));
+  env.ctx._sheetDataCache = {};
+  ok(env.call('adminScheduleTemplateEmail', { adminId: 'p2', templateId: 't', subject: 'S', sendAt: new Date(Date.now() + 3600e3).toISOString() }).ok === false, 'admins only');
+  ok(env.call('adminScheduleTemplateEmail', { adminId: 'p1', templateId: 't', subject: 'S', sendAt: new Date(Date.now() - 60e3).toISOString() }).ok === false, 'future only');
+  const r = env.call('adminScheduleTemplateEmail', { adminId: 'p1', templateId: 't', subject: 'Bowl picks due', audience: 'bowlNotEntered', sendAt: new Date(Date.now() + 3600e3).toISOString(), pushText: 'Tap to pick' });
+  ok(r.ok); eq(r.scheduled.length, 1); eq(r.scheduled[0].name, 'bowl_reminder');
+  sentMails.length = 0; sentRequests.length = 0; mailQuota = 100;
+  eq(env.ctx.runScheduledEmails_(), 0, 'not due yet'); eq(sentMails.length, 0);
+  const list = JSON.parse(env.props.SCHEDULED_EMAILS); list[0].sendAt = new Date(Date.now() - 1000).toISOString(); env.props.SCHEDULED_EMAILS = JSON.stringify(list);
+  mailQuota = 1;
+  eq(env.ctx.runScheduledEmails_(), 1);
+  eq(sentMails.length, 1, 'capped at the quota'); ok(sentMails[0].to !== 'p2@x.com', 'p2 already entered');
+  const done = JSON.parse(env.props.SCHEDULED_EMAILS_DONE)[0];
+  eq(done.sent, 1); eq(done.skippedForQuota, 1, 'p1 + p3 not entered (pending friend is not emailed)');
+  ok(pushes().length > 0 && pushes().every(m => m.notification.body === 'Tap to pick'), 'pushed');
+  eq(JSON.parse(env.props.SCHEDULED_EMAILS).length, 0, 'taken off the list');
+  eq(env.ctx.runScheduledEmails_(), 0, 'never sent twice');
+  // cancel
+  const c = env.call('adminScheduleTemplateEmail', { adminId: 'p1', templateId: 't', subject: 'X', sendAt: new Date(Date.now() + 7200e3).toISOString() });
+  eq(env.call('adminCancelScheduledEmail', { adminId: 'p1', id: c.scheduled[0].id }).scheduled.length, 0);
+  // the template list shows the queue and what ran
+  env.ctx.getEmailTemplateFolder_ = () => ({ getFiles: () => ({ hasNext: () => false }), getUrl: () => 'u' });
+  eq(env.call('adminListEmailTemplates', { adminId: 'p1' }).scheduledDone.length, 1);
+});
+
 test('season finale recap: a "Looking Ahead" section from the AI is removed, the rest is kept', () => {
   const env = loadBackend();
   const L = t => '<div style="font-size:11px;font-weight:800;">' + t + '</div>';

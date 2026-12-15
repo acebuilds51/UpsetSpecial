@@ -1,4 +1,4 @@
-// v37-bowl-late-entry-dec07  (Code.gs -- must equal CODE_VERSION below; a test checks it)
+// v38-scheduled-email-dec14  (Code.gs -- must equal CODE_VERSION below; a test checks it)
 /**
  * UPSET SPECIAL LEAGUE — Backend v2 (Google Apps Script)
  * --------------------------------------------------------
@@ -90,7 +90,7 @@ const POINT_VALUES = { round1: 1, quarter: 3, semi: 4, champion: 5 };
 // verify from a live response (added tonight to debug a deployment propagation
 // issue). Every API response includes this as `_version` -- if it's ever
 // missing or stale on a live response, the deployment isn't running current code.
-var CODE_VERSION = 'v37-bowl-late-entry-dec07';
+var CODE_VERSION = 'v38-scheduled-email-dec14';
 
 // Actions that never change anything in the cached state (players, season, rotation,
 // games, bowl games/champion/ledger). Every OTHER action busts the state cache on
@@ -226,6 +226,8 @@ function handle(e) {
       case 'adminSetBowlGames': result = apiAdminSetBowlGames(payload); break;
       case 'adminClearBowlPhase': result = apiAdminClearBowlPhase(payload); break;
       case 'adminRemoveBowlGame': result = apiAdminRemoveBowlGame(payload); break;
+      case 'adminScheduleTemplateEmail': result = apiAdminScheduleTemplateEmail(payload); break;
+      case 'adminCancelScheduledEmail': result = apiAdminCancelScheduledEmail(payload); break;
       case 'adminFetchBowlEspnLines': result = apiAdminFetchBowlEspnLines(payload); break;
       case 'adminPostBowlPhase': result = apiAdminPostBowlPhase(payload); break;
       case 'adminOverrideBowlLine': result = apiAdminOverrideBowlLine(payload); break;
@@ -3631,11 +3633,11 @@ function apiAdminRecordBowlWinners(payload) {
   var year = Number(payload.year || getSeasonConfig().year || new Date().getFullYear());
 
   // The SAME standings players see (computeBowlStandings: 1/3/4 pts by round, Upset Special
-  // spreads, the 5-pt champion bonus, round-1 tiebreaker), active players with points only.
+  // spreads, the 5-pt champion bonus, round-1 tiebreaker), everyone who scored.
   // This used to re-score everything at 1 pt a pick with no champion bonus.
-  var active = {};
-  sheetToObjects(SHEET_NAMES.PLAYERS).forEach(function(p) { if (p.active === true || p.active === 'TRUE') active[p.id] = true; });
-  var standings = computeBowlStandings().filter(function(s) { return active[s.playerId] && Number(s.points) > 0; });
+  // Everyone who scored counts -- including friends who joined just for the bowls and were
+  // never approved as regular-season members (points > 0 means they entered).
+  var standings = computeBowlStandings().filter(function(s) { return Number(s.points) > 0; });
 
   // Write top 3 to BowlWinners
   var ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -7364,7 +7366,9 @@ function apiAdminListEmailTemplates(payload) {
       ok: true,
       templates: out,
       folderUrl: folder.getUrl(),
-      quota: MailApp.getRemainingDailyQuota()
+      quota: MailApp.getRemainingDailyQuota(),
+      scheduled: scheduledEmailsView_().scheduled,
+      scheduledDone: scheduledEmailsView_().scheduledDone
     };
   } catch (e) {
     return { ok: false, error: 'Could not read template folder: ' + e.message };
@@ -7399,7 +7403,134 @@ function getEmailRecipients_(payload, testOnly) {
   if (payload.audience === 'notInstalled') {
     pool = pool.filter(function(p) { return !p.installedAt; });
   }
+  if (payload.audience === 'bowlNotEntered') {
+    var entered = bowlEntrantIds_();
+    pool = pool.filter(function(p) { return !entered[p.id]; });
+  }
   return pool.map(function(p) { return String(p.email).trim(); });
+}
+
+// Everyone with at least one Bowl Bonanza pick saved (approved or not -- friends who joined just
+// for the bowls stay "pending" and still play).
+function bowlEntrantIds_() {
+  var ids = {};
+  sheetToObjects(SHEET_NAMES.BOWL_PICKS).forEach(function(r) { if (r.playerId) ids[r.playerId] = true; });
+  return ids;
+}
+
+// ---------- SCHEDULED TEMPLATE EMAILS ----------
+// Admin -> Email -> Templates -> "Send later". Kept in the Script Property SCHEDULED_EMAILS and
+// sent by runScheduledEmails_ from the 5-minute checkGameFinalNotifications trigger (so up to ~5
+// minutes late). Recipients are worked out at SEND time, so with "Haven't entered Bowl Bonanza"
+// anyone who entered in the meantime is skipped. A scheduled send never goes over the daily mail
+// quota: it emails as many as the quota allows and says how many it skipped. With pushText set
+// it also pushes the same players (pushes have no daily quota).
+var SCHEDULED_EMAILS_KEY = 'SCHEDULED_EMAILS';
+var SCHEDULED_EMAILS_DONE_KEY = 'SCHEDULED_EMAILS_DONE';
+
+function readScheduledEmails_(key) {
+  try { return JSON.parse(PropertiesService.getScriptProperties().getProperty(key || SCHEDULED_EMAILS_KEY) || '[]'); }
+  catch (e) { return []; }
+}
+function writeScheduledEmails_(list, key) {
+  PropertiesService.getScriptProperties().setProperty(key || SCHEDULED_EMAILS_KEY, JSON.stringify(list));
+}
+function scheduledEmailsView_() {
+  return {
+    scheduled: readScheduledEmails_().sort(function(a, b) { return a.sendAt < b.sendAt ? -1 : 1; }),
+    scheduledDone: readScheduledEmails_(SCHEDULED_EMAILS_DONE_KEY).slice(-10).reverse()
+  };
+}
+
+function apiAdminScheduleTemplateEmail(payload) {
+  requireAdmin(payload);
+  var subject = String(payload.subject || '').trim();
+  if (!subject) return { ok: false, error: 'Subject is required.' };
+  if (!payload.templateId) return { ok: false, error: 'Missing templateId.' };
+  var name;
+  try { name = DriveApp.getFileById(payload.templateId).getName().replace(/\.html$/i, ''); }
+  catch (e) { return { ok: false, error: 'Could not read template: ' + e.message }; }
+  var when = new Date(payload.sendAt);
+  if (isNaN(when.getTime())) return { ok: false, error: 'Pick a send time.' };
+  if (when.getTime() < Date.now() + 60 * 1000) return { ok: false, error: 'Pick a time in the future.' };
+  if (when.getTime() > Date.now() + 14 * 86400000) return { ok: false, error: 'Pick a time within the next 14 days.' };
+  var audience = ['all', 'notInstalled', 'bowlNotEntered'].indexOf(payload.audience) >= 0 ? payload.audience : 'all';
+  var lock = LockService.getScriptLock();
+  try { lock.waitLock(15000); } catch (e) { return { ok: false, error: 'Busy -- try again in a moment.' }; }
+  try {
+    var list = readScheduledEmails_();
+    list.push({ id: genId('se'), templateId: String(payload.templateId), name: name, subject: subject, audience: audience,
+      sendAt: when.toISOString(), pushText: String(payload.pushText || '').trim().slice(0, 180), createdBy: payload.adminId });
+    writeScheduledEmails_(list);
+  } finally { lock.releaseLock(); }
+  return Object.assign({ ok: true }, scheduledEmailsView_());
+}
+
+function apiAdminCancelScheduledEmail(payload) {
+  requireAdmin(payload);
+  var lock = LockService.getScriptLock();
+  try { lock.waitLock(15000); } catch (e) { return { ok: false, error: 'Busy -- try again in a moment.' }; }
+  try {
+    writeScheduledEmails_(readScheduledEmails_().filter(function(s) { return s.id !== payload.id; }));
+  } finally { lock.releaseLock(); }
+  return Object.assign({ ok: true }, scheduledEmailsView_());
+}
+
+// Called every 5 minutes. Cheap when nothing is due (one Script Property read).
+function runScheduledEmails_() {
+  var list = readScheduledEmails_();
+  var now = Date.now();
+  if (!list.some(function(s) { return new Date(s.sendAt).getTime() <= now; })) return 0;
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return 0;
+  var due;
+  try {
+    // taken off the list BEFORE sending, so a slow or failed run can never send twice
+    list = readScheduledEmails_();
+    due = list.filter(function(s) { return new Date(s.sendAt).getTime() <= now; });
+    writeScheduledEmails_(list.filter(function(s) { return new Date(s.sendAt).getTime() > now; }));
+  } finally { lock.releaseLock(); }
+  due.forEach(function(s) {
+    var result = { id: s.id, name: s.name, subject: s.subject, audience: s.audience, sendAt: s.sendAt, ranAt: new Date().toISOString() };
+    try {
+      var html = DriveApp.getFileById(s.templateId).getBlob().getDataAsString();
+      var recipients = getEmailRecipients_({ audience: s.audience }, false);
+      var quota = MailApp.getRemainingDailyQuota();
+      var sent = 0, failed = 0;
+      recipients.slice(0, Math.max(0, quota)).forEach(function(addr) {
+        try { MailApp.sendEmail({ to: addr, subject: s.subject, htmlBody: html, name: 'Upset Special League' }); sent++; }
+        catch (e) { failed++; Logger.log('Scheduled send failed to ' + addr + ': ' + e.message); }
+      });
+      result.sent = sent; result.failed = failed; result.skippedForQuota = Math.max(0, recipients.length - Math.max(0, quota));
+      if (s.pushText) result.pushed = pushScheduledReminder_(s);
+      logEmailSend_(s.subject, sent, 'scheduled', s.createdBy);
+    } catch (e) {
+      result.error = e.message;
+      Logger.log('Scheduled email ' + s.id + ' failed: ' + e.message);
+    }
+    var done = readScheduledEmails_(SCHEDULED_EMAILS_DONE_KEY);
+    done.push(result);
+    writeScheduledEmails_(done.slice(-20), SCHEDULED_EMAILS_DONE_KEY);
+  });
+  return due.length;
+}
+
+// The same players as the email (active; for bowlNotEntered only those who haven't entered),
+// one push each to every phone they have. Bowl reminders open the Bowl tab.
+function pushScheduledReminder_(s) {
+  var entered = s.audience === 'bowlNotEntered' ? bowlEntrantIds_() : {};
+  var view = s.audience === 'bowlNotEntered' ? 'bowl' : 'home';
+  var data = pushData_('reminder', 'scheduled-' + s.id, view);
+  var messages = [];
+  playersLite_().forEach(function(p) {
+    if (!p.active || !p.fcmToken || entered[p.id]) return;
+    if (s.audience === 'notInstalled' && p.installedAt) return;
+    String(p.fcmToken).split(',').forEach(function(t) {
+      t = t.trim();
+      if (t) messages.push({ token: t, title: s.subject, body: s.pushText, data: data });
+    });
+  });
+  return messages.length ? sendFcmBatch_(messages) : 0;
 }
 
 // Log every send so there's a paper trail.

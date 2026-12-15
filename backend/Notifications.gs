@@ -1,4 +1,4 @@
-// v37-bowl-late-entry-dec07  (Notifications.gs -- the backend version this copy belongs to; must equal CODE_VERSION in Code.gs)
+// v38-scheduled-email-dec14  (Notifications.gs -- the backend version this copy belongs to; must equal CODE_VERSION in Code.gs)
 // ============================================================
 //  UPSET SPECIAL — Notifications & week/season finalization (v2, Sep 2026)
 //
@@ -75,6 +75,8 @@ function isTrue_(v) { return v === true || v === 'TRUE'; }
 
 // ---- Final-score pushes + week wrap-up (trigger: every 5 minutes) ----
 function checkGameFinalNotifications() {
+  // scheduled template emails (Admin -> Email -> Send later) ride on this 5-minute trigger
+  try { runScheduledEmails_(); } catch (e) { Logger.log('Scheduled email error: ' + e.message); }
   runWithOneStaleSignal_(function() {
     try { checkUpsetAlerts_(); } catch (e) { Logger.log('Upset alert error: ' + e.message); }
     checkGameFinalNotifications_();
