@@ -499,7 +499,7 @@ table.simple td{ padding:10px 6px; border-bottom:1px solid var(--hairline-soft);
 // owner can see at a glance whether a phone is running the latest version.
 // v14.0 (2026-09-29): Cloudflare front door, safe pick-save retries, picker screen keeps
 // selections, update banner on resume, This Week fits on phones.
-const VERSION = 'v15.16';
+const VERSION = 'v15.17';
 
 const CONFIG = {
   // Cloudflare front door (worker/, docs/cloudflare-front-door-plan.md): passes every request to
@@ -7246,9 +7246,9 @@ function renderBowlChampionTab(el) {
 
 /* ---- Bowl standings ---- */
 function computeBowlStandingsLocally() {
-  // everyone who entered counts, including friends who joined just for the bowls (never approved)
+  // only players who entered (saved bowl picks), including friends who joined just for the bowls (never approved)
   const entered = bowlEntrantIdsLocal_();
-  const players = State.players.filter(p => p.active || entered[p.id]);
+  const players = State.players.filter(p => entered[p.id]);
   const finalGames = State.bowlGames.filter(isGameFinal);
   const champPicks = State.bowlChampion || [];
   const actualChampion = State.season.bowlChampionWinner || '';
@@ -7289,8 +7289,8 @@ function renderBowlStandingsTab(el) {
   const standings = computeBowlStandingsLocally();
   el.innerHTML = `
     <div class="card">
-      <div class="card-title">Bowl Bonanza Standings</div>
-      ${standings.length === 0 ? '<div class="empty-state"><p>No completed bowl games yet.</p></div>' : standings.map((s, i) => `
+      <div class="card-title">Bowl Bonanza Standings</div>${standings.length ? `<p class="helptext" style="margin-bottom:8px;">${standings.length} entered</p>` : ''}
+      ${standings.length === 0 ? '<div class="empty-state"><p>Nobody has entered yet.</p></div>' : standings.map((s, i) => `
         <div class="standing-row ${i === 0 ? 'rank-1' : ''}">
           <div class="standing-rank">${i + 1}</div>
           <div style="flex:1;">
