@@ -499,7 +499,7 @@ table.simple td{ padding:10px 6px; border-bottom:1px solid var(--hairline-soft);
 // owner can see at a glance whether a phone is running the latest version.
 // v14.0 (2026-09-29): Cloudflare front door, safe pick-save retries, picker screen keeps
 // selections, update banner on resume, This Week fits on phones.
-const VERSION = 'v15.18';
+const VERSION = 'v15.19';
 
 const CONFIG = {
   // Cloudflare front door (worker/, docs/cloudflare-front-door-plan.md): passes every request to
@@ -5565,6 +5565,39 @@ function isBowlPhasePosted(phase) {
   return games.length > 0 && games.every(isBowlGamePosted_);
 }
 function getMyBowlPicksForPhase(phase) { return (State.bowlPicks || []).filter(p => p.phase === phase && p.playerId === State.player.id); }
+// A locked game counts only as the server saved it: a pick tapped but never submitted before the
+// lock is dropped (sending it made the server reject the whole card), and an unsaved change to a
+// saved pick goes back to the saved one. Returns how many unsaved picks were dropped or put back.
+function syncLockedBowlDrafts_(phase, games) {
+  const mine = getMyBowlPicksForPhase(phase);
+  let undone = 0;
+  games.filter(g => isGamePickLocked(g)).forEach(g => {
+    const rows = mine.filter(p => p.gameId === g.gameId);
+    const upset = rows.find(p => p.isUpset === true || p.isUpset === 'TRUE');
+    const saved = upset || rows[0];
+    const d = _bowlDraftPicks[g.gameId];
+    if (d && d.pickedTeam && (!saved || d.pickedTeam !== saved.pickedTeam || !!d.isUpset !== !!upset)) undone++;
+    if (saved) _bowlDraftPicks[g.gameId] = { pickedTeam: saved.pickedTeam, isUpset: !!upset };
+    else delete _bowlDraftPicks[g.gameId];
+    _bowlUpsetGameIds = _bowlUpsetGameIds.filter(id => id !== g.gameId);
+    if (upset) _bowlUpsetGameIds.push(g.gameId);
+  });
+  return undone;
+}
+// What the card still needs: only games that haven't locked, plus the Upset Specials that can
+// still be placed (upsets already saved on locked games count). Same rule as the server.
+function bowlCardProgress_(games, expectedUpsets) {
+  const draft = g => _bowlDraftPicks[g.gameId] || {};
+  const open = games.filter(g => !isGamePickLocked(g));
+  const lockedUpsets = games.filter(g => isGamePickLocked(g) && draft(g).isUpset).length;
+  return { open: open.length, locked: games.length - open.length, picked: open.filter(g => draft(g).pickedTeam).length,
+    upsets: games.filter(g => draft(g).isUpset).length, neededUpsets: Math.min(expectedUpsets, open.length + lockedUpsets) };
+}
+function bowlProgressText_(games, expectedUpsets) {
+  const b = bowlCardProgress_(games, expectedUpsets);
+  return (b.open ? `${b.picked}/${b.open} open games picked` : 'All games locked') +
+    (b.neededUpsets ? ` · ${b.upsets}/${b.neededUpsets} upsets` : '') + (b.open && b.locked ? ` · ${b.locked} locked` : '');
+}
 // Bowl picks arrive packed (bowlPicksCompact, see compactBowlPicks_ in Code.gs).
 function unpackBowlPicks(d) {
   if (!d) return [];
@@ -7062,14 +7095,13 @@ function renderBowlPhaseTab(el, phase) {
     });
   }
 
-  const pickedCount = games.filter(g => _bowlDraftPicks[g.gameId] && _bowlDraftPicks[g.gameId].pickedTeam).length;
-  const upsetCount = games.filter(g => _bowlDraftPicks[g.gameId] && _bowlDraftPicks[g.gameId].isUpset).length;
+  syncLockedBowlDrafts_(phase, games); // after the merge above, which only runs on an empty card
 
   el.innerHTML = `
     <div class="card">
       <div class="flex-between">
         <span class="phase-badge">${BOWL_PHASE_LABELS[phase]} <span class="phase-pts">${pointValue} pt${pointValue > 1 ? 's' : ''}/game</span></span>
-        <span class="helptext">${pickedCount}/${games.length} picked${expectedUpsets ? ` &middot; ${upsetCount}/${expectedUpsets} upsets` : ''}</span>
+        <span class="helptext" id="bowl-progress" style="text-align:right;">${bowlProgressText_(games, expectedUpsets)}</span>
       </div>
     </div>
     <div id="bowl-games-list"></div>
@@ -7081,6 +7113,8 @@ function renderBowlPhaseTab(el, phase) {
 
 function renderBowlGamesList(games, phase, expectedUpsets) {
   const wrap = document.getElementById('bowl-games-list');
+  const progress = document.getElementById('bowl-progress');
+  if (progress) progress.textContent = bowlProgressText_(games, expectedUpsets); // keeps up with every tap
   wrap.innerHTML = games.map(g => {
     const draft = _bowlDraftPicks[g.gameId] || {};
     const favTeam = g.favorite;
@@ -7173,6 +7207,12 @@ function renderBowlGamesList(games, phase, expectedUpsets) {
 }
 
 async function submitBowlPicksForPhase(phase, games, expectedUpsets) {
+  if (syncLockedBowlDrafts_(phase, games)) {
+    // a game locked while the card was open: show the card as it now stands before anything is sent
+    renderBowlGamesList(games, phase, expectedUpsets);
+    showToast('A game locked before you submitted, so that pick was not counted. Check your card and tap Submit again.', 'error');
+    return;
+  }
   // One straight pick per game; a game flagged as an Upset Special ALSO sends an upset row
   // (the server expects every game's straight pick plus the 2 upset rows).
   const straight = games.map(g => {
@@ -7184,11 +7224,8 @@ async function submitBowlPicksForPhase(phase, games, expectedUpsets) {
   const picks = straight.concat(upsets);
 
   // Late entries: games that locked before you picked them are skipped (same rule as the server)
-  const openGames = games.filter(g => !isGamePickLocked(g));
-  const missing = openGames.filter(g => !(_bowlDraftPicks[g.gameId] && _bowlDraftPicks[g.gameId].pickedTeam));
-  if (missing.length) { showToast(`Pick all ${openGames.length} games that haven't kicked off (${missing.length} left)`, 'error'); return; }
-  const lockedUpsets = upsets.filter(u => isGamePickLocked(games.find(g => g.gameId === u.gameId))).length;
-  const neededUpsets = Math.min(expectedUpsets, openGames.length + lockedUpsets);
+  const { open, picked, neededUpsets } = bowlCardProgress_(games, expectedUpsets);
+  if (picked < open) { showToast(`Pick all ${open} games that haven't locked (${open - picked} left)`, 'error'); return; }
   if (upsets.length !== neededUpsets) { showToast(`This phase requires exactly ${neededUpsets} Upset Special pick(s)`, 'error'); return; }
 
   const btn = document.getElementById('submit-bowl-picks-btn');
