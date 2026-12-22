@@ -1,4 +1,4 @@
-// v38-scheduled-email-dec14  (Code.gs -- must equal CODE_VERSION below; a test checks it)
+// v39-bowl-audiences-dec21  (Code.gs -- must equal CODE_VERSION below; a test checks it)
 /**
  * UPSET SPECIAL LEAGUE — Backend v2 (Google Apps Script)
  * --------------------------------------------------------
@@ -90,7 +90,7 @@ const POINT_VALUES = { round1: 1, quarter: 3, semi: 4, champion: 5 };
 // verify from a live response (added tonight to debug a deployment propagation
 // issue). Every API response includes this as `_version` -- if it's ever
 // missing or stale on a live response, the deployment isn't running current code.
-var CODE_VERSION = 'v38-scheduled-email-dec14';
+var CODE_VERSION = 'v39-bowl-audiences-dec21';
 
 // Actions that never change anything in the cached state (players, season, rotation,
 // games, bowl games/champion/ledger). Every OTHER action busts the state cache on
@@ -7367,6 +7367,7 @@ function apiAdminListEmailTemplates(payload) {
       templates: out,
       folderUrl: folder.getUrl(),
       quota: MailApp.getRemainingDailyQuota(),
+      audiences: EMAIL_AUDIENCES_,
       scheduled: scheduledEmailsView_().scheduled,
       scheduledDone: scheduledEmailsView_().scheduledDone
     };
@@ -7399,15 +7400,53 @@ function getEmailRecipients_(payload, testOnly) {
     var chosen = players.filter(function(p) { return ids.indexOf(p.id) !== -1 && p.email && String(p.email).indexOf('@') > 0; });
     return chosen.map(function(p) { return String(p.email).trim(); });
   }
-  var pool = players.filter(function(p) { return p.active && p.email && String(p.email).indexOf('@') > 0; });
-  if (payload.audience === 'notInstalled') {
-    pool = pool.filter(function(p) { return !p.installedAt; });
-  }
-  if (payload.audience === 'bowlNotEntered') {
-    var entered = bowlEntrantIds_();
-    pool = pool.filter(function(p) { return !entered[p.id]; });
-  }
+  var inAudience = audienceFilter_(payload.audience);
+  var pool = players.filter(function(p) { return inAudience(p) && p.email && String(p.email).indexOf('@') > 0; });
   return pool.map(function(p) { return String(p.email).trim(); });
+}
+
+// The template "Send To" choices. The app only offers the ones listed here (sent with the template
+// list), so a newer app on an older backend can't fall back to emailing everyone.
+var EMAIL_AUDIENCES_ = ['all', 'notInstalled', 'bowlNotEntered', 'bowlEntered', 'bowlMissingPicks'];
+
+// -> function(player) saying whether they belong to the audience; used by the emails AND the
+// scheduled push so both reach the same people. An unknown audience matches nobody.
+function audienceFilter_(audience) {
+  audience = audience || 'all';
+  var isActive = function(p) { return p.active === true || p.active === 'TRUE'; };
+  if (audience === 'all') return isActive;
+  if (audience === 'notInstalled') return function(p) { return isActive(p) && !p.installedAt; };
+  if (audience === 'bowlNotEntered' || audience === 'bowlEntered') {
+    var entered = bowlEntrantIds_();
+    // entrants count even while "pending": friends who joined just for the bowls are never approved
+    return audience === 'bowlEntered' ? function(p) { return !!entered[p.id]; } : function(p) { return isActive(p) && !entered[p.id]; };
+  }
+  if (audience === 'bowlMissingPicks') {
+    var missing = bowlMissingPickIds_();
+    return function(p) { return !!missing[p.id]; };
+  }
+  return function() { return false; };
+}
+
+// Bowl entrants who still have something to pick in the latest posted round: a game that hasn't
+// locked, or (Semifinals) the Champion pick before the first semi locks.
+function bowlMissingPickIds_() {
+  var games = sheetToObjects(SHEET_NAMES.BOWL_GAMES).filter(function(g) { return g.locked === true || g.locked === 'TRUE'; });
+  var phase = ['semi', 'quarter', 'round1'].find(function(ph) { return games.some(function(g) { return g.phase === ph; }); });
+  if (!phase) return {};
+  var now = new Date();
+  var phaseGames = games.filter(function(g) { return g.phase === phase; });
+  var open = phaseGames.filter(function(g) { return !isGameLockedServer(g, now); });
+  var has = {};
+  sheetToObjects(SHEET_NAMES.BOWL_PICKS).forEach(function(r) { if (r.phase === phase) has[r.playerId + '|' + r.gameId] = true; });
+  var champOpen = phase === 'semi' && open.length === phaseGames.length;
+  var champ = {};
+  if (champOpen) sheetToObjects(SHEET_NAMES.BOWL_CHAMPION).forEach(function(c) { champ[c.playerId] = true; });
+  var missing = {};
+  Object.keys(bowlEntrantIds_()).forEach(function(id) {
+    if (open.some(function(g) { return !has[id + '|' + g.gameId]; }) || (champOpen && !champ[id])) missing[id] = true;
+  });
+  return missing;
 }
 
 // Everyone with at least one Bowl Bonanza pick saved (approved or not -- friends who joined just
@@ -7454,7 +7493,8 @@ function apiAdminScheduleTemplateEmail(payload) {
   if (isNaN(when.getTime())) return { ok: false, error: 'Pick a send time.' };
   if (when.getTime() < Date.now() + 60 * 1000) return { ok: false, error: 'Pick a time in the future.' };
   if (when.getTime() > Date.now() + 14 * 86400000) return { ok: false, error: 'Pick a time within the next 14 days.' };
-  var audience = ['all', 'notInstalled', 'bowlNotEntered'].indexOf(payload.audience) >= 0 ? payload.audience : 'all';
+  var audience = payload.audience || 'all';
+  if (EMAIL_AUDIENCES_.indexOf(audience) < 0) return { ok: false, error: 'Unknown Send To choice.' };
   var lock = LockService.getScriptLock();
   try { lock.waitLock(15000); } catch (e) { return { ok: false, error: 'Busy -- try again in a moment.' }; }
   try {
@@ -7515,16 +7555,15 @@ function runScheduledEmails_() {
   return due.length;
 }
 
-// The same players as the email (active; for bowlNotEntered only those who haven't entered),
+// The same players as the email (audienceFilter_),
 // one push each to every phone they have. Bowl reminders open the Bowl tab.
 function pushScheduledReminder_(s) {
-  var entered = s.audience === 'bowlNotEntered' ? bowlEntrantIds_() : {};
-  var view = s.audience === 'bowlNotEntered' ? 'bowl' : 'home';
+  var inAudience = audienceFilter_(s.audience);
+  var view = String(s.audience).indexOf('bowl') === 0 ? 'bowl' : 'home';
   var data = pushData_('reminder', 'scheduled-' + s.id, view);
   var messages = [];
   playersLite_().forEach(function(p) {
-    if (!p.active || !p.fcmToken || entered[p.id]) return;
-    if (s.audience === 'notInstalled' && p.installedAt) return;
+    if (!p.fcmToken || !inAudience(p)) return;
     String(p.fcmToken).split(',').forEach(function(t) {
       t = t.trim();
       if (t) messages.push({ token: t, title: s.subject, body: s.pushText, data: data });
@@ -7563,7 +7602,7 @@ function apiAdminSendTemplateEmail(payload) {
   var testOnly = !!payload.testOnly;
   var recipients = getEmailRecipients_(payload, testOnly);
   if (recipients.length === 0) {
-    return { ok: false, error: testOnly ? 'No email address on your player record.' : 'No active players with email addresses.' };
+    return { ok: false, error: testOnly ? 'No email address on your player record.' : 'Nobody in that Send To group has an email address on file.' };
   }
 
   var quota = MailApp.getRemainingDailyQuota();

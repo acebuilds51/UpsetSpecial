@@ -767,6 +767,32 @@ test('scheduled template email: waits for its time, goes only to players who hav
   eq(env.call('adminListEmailTemplates', { adminId: 'p1' }).scheduledDone.length, 1);
 });
 
+test('bowl email audiences: entrants (incl. pending friends) and entrants still missing picks in the latest round; unknown reaches nobody', () => {
+  const env = loadBackend(); seedLeague(env); enablePush(env);
+  const pl = env.ss.getSheetByName('Players'); const h = pl._data[0];
+  pl._data.slice(1).forEach(row => { row[h.indexOf('email')] = row[h.indexOf('id')] + '@x.com'; });
+  pl.appendRow(h.map(k => ({ id: 'pf', name: 'Friend', teamName: 'FRIEND', pin: '3333', isAdmin: false, active: false, email: 'pf@x.com' })[k] ?? ''));
+  const add = (tab, o) => { const s = env.ss.getSheetByName(tab); s.appendRow(s._data[0].map(k => o[k] ?? '')); env.ctx._sheetDataCache = {}; };
+  const at = hrs => new Date(Date.now() + hrs * 3600e3).toISOString();
+  const who = a => env.ctx.getEmailRecipients_({ audience: a }, false).map(e => e.split('@')[0]).sort().join();
+  const game = (phase, id, hrs) => add('BowlGames', { phase, gameId: id, awayTeam: 'A' + id, homeTeam: 'H' + id, favorite: 'H' + id, spread: 3, kickoff: at(hrs), locked: true, isFinal: false });
+  const pick = (phase, playerId, gameId) => add('BowlPicks', { phase, playerId, gameId, pickedTeam: 'A' + gameId, isUpset: false });
+  game('round1', 'r', 5); pick('round1', 'p2', 'r'); pick('round1', 'p3', 'r'); pick('round1', 'pf', 'r');
+  eq(who('bowlEntered'), 'p2,p3,pf'); eq(who('bowlNotEntered'), 'p1'); eq(who('bowlMissingPicks'), '');
+  game('quarter', 'q1', -1); game('quarter', 'q2', 5);
+  eq(who('bowlMissingPicks'), 'p2,p3,pf', 'a new round: everyone who entered owes picks, p1 never entered');
+  pick('quarter', 'p2', 'q2');
+  eq(who('bowlMissingPicks'), 'p3,pf', 'p2 is done: the locked game can no longer be picked');
+  game('semi', 's1', 48); game('semi', 's2', 72); pick('semi', 'p2', 's1'); pick('semi', 'p2', 's2');
+  eq(who('bowlMissingPicks'), 'p2,p3,pf', 'p2 still owes the Champion pick');
+  add('BowlChampion', { playerId: 'p2', teamPicked: 'As1' });
+  eq(who('bowlMissingPicks'), 'p3,pf');
+  eq(who('all'), 'p1,p2,p3'); eq(who('typo'), '', 'never falls back to everyone');
+  env.ctx.DriveApp = { getFileById: () => ({ getName: () => 'x.html' }) };
+  ok(env.call('adminScheduleTemplateEmail', { adminId: 'p1', templateId: 't', subject: 'S', audience: 'typo', sendAt: at(1) }).ok === false);
+  eq(env.call('adminScheduleTemplateEmail', { adminId: 'p1', templateId: 't', subject: 'S', audience: 'bowlMissingPicks', sendAt: at(1) }).scheduled[0].audience, 'bowlMissingPicks');
+});
+
 test('season finale recap: a "Looking Ahead" section from the AI is removed, the rest is kept', () => {
   const env = loadBackend();
   const L = t => '<div style="font-size:11px;font-weight:800;">' + t + '</div>';
